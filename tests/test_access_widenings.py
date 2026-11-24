@@ -154,5 +154,37 @@ class TestNarrowings(Base):
             self.assertEqual(res["status"], status, (role, res))
 
 
+
+class TestCompanyContexts(Base):
+    """A user with several companies is also probed as UID@CID (that company selected alone). Its cells are
+    compared like any other; a TSV row for UID@CID, or for UID, covers them."""
+
+    @staticmethod
+    def snap(ids):
+        s = probe(SRC)
+        s["roles"].append("8@2")
+        s["access"]["8@2"] = {m: {op: [False, []] for op in pv.OPS} for m in s["models"]}
+        s["access"]["8@2"]["mail.message"]["create"] = [True, [[i, i] for i in ids]]
+        return s
+
+    def company_verdict(self, rows, mig_ids):
+        run = pv.Run()
+        rules = pv.AccessRules(pv.read_narrowings(self.tsv([])), pv.read_widenings(self.tsv(rows), SIGNER), SIGNER)
+        pv.check_effective_access(run, self.snap([1]), self.snap(mig_ids), rules, ({}, []))
+        (res,) = [r for r in run.results if r["check"].startswith(TITLE)]
+        return res
+
+    def test_a_widening_with_one_company_selected_fails(self):
+        res = self.company_verdict([], [1, 2])
+        self.assertEqual(res["status"], "FAIL", res)
+        self.assertIn("8@2/mail.message/create", res["detail"])
+
+    def test_a_uid_row_or_its_company_row_covers_it_another_company_row_does_not(self):
+        for role in ("8", "8@2"):
+            res = self.company_verdict([("mail.message", "create", role, 1, SIGNED)], [1, 2])
+            self.assertEqual(res["status"], "PASS", (role, res))
+        res = self.company_verdict([("mail.message", "create", "8@3", 1, SIGNED)], [1, 2])
+        self.assertEqual(res["status"], "FAIL", res)
+
 if __name__ == "__main__":
     unittest.main()

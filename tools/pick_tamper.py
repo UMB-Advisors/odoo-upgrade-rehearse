@@ -20,7 +20,8 @@ if kind == "cell":
     cells = sorted({(m, op, r) for r in map(str, data["roles"]) if isinstance(data["access"].get(r), dict)
                     and data.get("role_groups", {}).get(r)
                     for m, row in data["access"][r].items() for op, c in row.items() if c[0] is False},
-                   key=lambda c: (c[0].startswith("ir."), c[1] != "read", c[0], c[1], int(c[2])))
+                   key=lambda c: (c[0].startswith("ir."), c[1] != "read", c[0], c[1],
+                                  tuple(int(x) for x in c[2].split("@"))))
     if cells:
         m, op, r = cells[0]
         print(m, op, r, data["role_groups"][r][0])

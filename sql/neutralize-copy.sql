@@ -29,8 +29,10 @@ DO $$ BEGIN
 END $$;
 
 -- 4. credentials and integration endpoints replaced; new database identity
+-- (a key ending in .url or _url is an endpoint, even when it looks like a credential: it gets the url sentinel below)
 UPDATE ir_config_parameter SET value = 'rehearse-neutralized'
  WHERE key ~* '(token|secret|password|passwd|api[_.]?key|client[_.]?(id|secret)|refresh|credential|private[_.]?key|webhook)'
+   AND key !~* '[._]url$'
    AND value IS DISTINCT FROM 'rehearse-neutralized';
 UPDATE ir_config_parameter SET value = 'http://rehearse.invalid' WHERE key = 'web.base.url';
 -- integration endpoints kept as parameters (any key ending in .url or _url)

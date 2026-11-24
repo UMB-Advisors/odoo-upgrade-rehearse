@@ -1,5 +1,6 @@
 # Sourced by bin/odoo-upgrade-rehearse: the hook stages. Needs, from the caller: here out verdict g_hook,
-# the stage() helper, and whatever the hook files themselves use (psql_db, db, net, p, image, ...).
+# the stage() helper, and whatever the hook files themselves use (psql_db, db, net, p, image, run_label, ...).
+# A container a hook starts must carry --label "$run_label": cleanup removes exactly the containers with it.
 #
 # A gate file's hook= is MANDATORY once named: it runs after verify and is fail closed. A missing file, a
 # file that does not define hook(), a hook() that exits instead of returning, or a non-zero rc sets verdict=1.

@@ -91,6 +91,23 @@ class TestNeutralizeSql(unittest.TestCase):
         self.cr.execute("INSERT INTO ir_config_parameter (key, value) VALUES ('acme_sync.client_secret', '5')")
         with self.assertRaisesRegex(self.pg.Error, "credential parameters not replaced: 1"):
             self.cr.execute(sql("neutralize-check.sql"))
+    def test_a_webhook_url_parameter_gets_the_url_sentinel_and_passes(self):
+        self.cr.execute("INSERT INTO ir_config_parameter (key, value) VALUES ('acme.webhook_url', 'https://api.example/hook')")
+        self.cr.execute(sql("neutralize-copy.sql"))
+        self.assertEqual(self.param("acme.webhook_url"), "http://rehearse-neutralized.invalid")
+        self.cr.execute(sql("neutralize-check.sql"))
+
+    def test_a_url_parameter_passes_only_with_a_invalid_host(self):
+        self.cr.execute(sql("neutralize-copy.sql"))
+        put = "UPDATE ir_config_parameter SET value = %s WHERE key = 'acme_sync.endpoint_url'"
+        for value in ("https://api.example/.invalid/", "https://x.invalid@api.example/", "https://h.invalid.example/"):
+            self.cr.execute(put, [value])
+            with self.assertRaisesRegex(self.pg.Error, "url parameters not on .invalid: 1", msg=value):
+                self.cr.execute(sql("neutralize-check.sql"))
+        for value in ("http://h.invalid", "https://u:p@h.invalid:8443/x?y", "HTTP://H.INVALID/"):
+            self.cr.execute(put, [value])
+            self.cr.execute(sql("neutralize-check.sql"))
+
 
 OPTIONAL = """
 CREATE TABLE payment_provider (id serial PRIMARY KEY, state text, stripe_secret_key text, stripe_webhook_secret text,

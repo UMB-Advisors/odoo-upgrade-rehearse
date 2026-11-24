@@ -202,6 +202,14 @@ class TestManifestClassification(unittest.TestCase):
         orphan = self.counts(src, f"INSERT INTO x_thing VALUES (1, {OLD}), (9, {NEW});")
         self.assertEqual(self.line(orphan, "rows per model")["data"]["unexplained"], ["x.thing:9"], orphan)
 
+    def test_rows_of_a_model_empty_on_the_source_are_compared(self):
+        res = self.counts("", f"INSERT INTO x_thing VALUES (9, {NEW});")
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.thing:9"]), res)
+        res = self.counts("", f"INSERT INTO x_thing VALUES (9, {NEW});"
+                              "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 9, 'mod', 'nine');")
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+
     def test_no_log_explains_nothing(self):
         s = self.db(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED)
         d = self.db(f"INSERT INTO x_thing VALUES (2, {OLD});")
@@ -253,6 +261,32 @@ class TestManifestClassification(unittest.TestCase):
         self.assertEqual(self.line(ok, "attachment rows")["status"], "PASS", ok)
         bad = self.files(src, f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED, unlink("x.thing", [1]))
         self.assertEqual(self.line(bad, "attachment rows")["data"]["unexplained"], ["ir.attachment:11"], bad)
+
+    def test_the_file_of_an_attachment_the_upgrade_created_is_checked(self):
+        src = f"INSERT INTO x_thing VALUES (1, {OLD});" + self.OWNED
+        dst = src + (f"INSERT INTO ir_attachment VALUES (11, 'ab/missing-attachment', 'c', 'x.thing', 'new', 1, NULL,"
+                     f" NULL, NULL, {NEW}, {NEW});")
+        res = self.files(src, dst)
+        self.assertEqual(self.line(res, "attachment rows")["status"], "PASS", res)  # the new row is explained
+        r = self.line(res, "every migrated attachment")
+        self.assertEqual(r["status"], "FAIL", res)
+        self.assertIn("id=11 ab/missing-attachment: file missing", r["detail"])
+
+    # ---- api keys
+    KEYS = ("ALTER TABLE ir_module_module ADD COLUMN latest_version text;"
+            "UPDATE ir_module_module SET latest_version = '19.0.1.3' WHERE name = 'base';"
+            "CREATE TABLE res_users_apikeys (id int PRIMARY KEY, name text, user_id int, scope text,"
+            " expiration_date timestamp, index text, key text);"
+            "INSERT INTO res_users_apikeys VALUES (12, 'rehearse-probe', 2, NULL, NULL, 'i12', 'h12'),"
+            " (13, 'rehearse-probe', 2, NULL, NULL, 'i13', 'h13');")
+
+    def test_a_real_key_named_like_the_probe_key_is_compared(self):
+        s, d = self.db(self.KEYS), self.db(self.KEYS.replace("'h12'", "'changed'"))
+        run = pv.Run()
+        pv.check_apikey_rows(run, s, d)
+        r = self.line(run.results, "existing key rows")
+        self.assertEqual(r["status"], "FAIL", run.results)
+        self.assertIn("ids [12]", r["detail"])
 
     def test_reloaded_binary_of_module_data_is_info_only_without_noupdate(self):
         def run(noupdate, when):

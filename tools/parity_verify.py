@@ -178,8 +178,10 @@ def diff_rows(src, dst, limit=5):
 LOG_TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 LOG_UNLINK = re.compile(r"odoo\.models\.unlink: User #\d+ deleted (\S+) records with IDs: \[([\d, ]*)\]")
 LOG_XMLID = re.compile(r"odoo\.addons\.base\.models\.ir_model: Deleting (\d+)@(\S+) \((\S+)\)")
-# OpenUpgrade's logged_query of a delete by id (merge_records, delete_records_safely_by_xml_id, scripts)
-LOG_SQLDEL = re.compile(r"OpenUpgrade: ([1-9]\d*) rows affected after \S+ running DELETE FROM \"?(\w+)\"? WHERE \"?id\"? IN \(([\d, ]+)\)")
+# OpenUpgrade's logged_query of a delete by id (merge_records, delete_records_safely_by_xml_id, scripts), matched
+# against the whole logged statement (header line plus continuation lines, whitespace collapsed): nothing may follow
+# the id list, so a wider statement is a predicate
+SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)\s*;?$')
 LOG_DEL = re.compile(r"^(\S+)\s*/\s*(\S+)\s*/\s*(\S+) \([^)]*\)\s*:\s*DEL\b")
 # children that point at their owner by (model column, id column) instead of a foreign key
 # any other OpenUpgrade logged DELETE (a predicate, not ids): named in FAIL lines; an explanation only for
@@ -249,10 +251,22 @@ class Explain:
                     if rm:
                         regular_hits.append((n, int(m.group(1)), int(rm.group(1)), int(rm.group(2)), int(rm.group(3))))
                 m = LOG_ANYDEL.search(line)
-                if m:  # the query is on this line or, for a multi-line logged_query, the next one
-                    rows, sql = int(m.group(1) or m.group(2)), (m.group(3) or (lines[n] if n < len(lines) else "")).strip()
-                    dm = re.match(r'DELETE FROM "?(\w+)"?', sql)
-                    if dm and not LOG_SQLDEL.search(line):
+                if m:  # the whole statement: the rest of this line plus a multi-line logged_query's continuation lines
+                    rows, sql = int(m.group(1) or m.group(2)), [m.group(3) or ""]
+                    for nxt in lines[n:]:
+                        if LOG_TS.match(nxt):
+                            break
+                        sql.append(nxt)
+                    sql = re.sub(r"\s+", " ", " ".join(sql)).strip()
+                    im, dm = SQL_IDDEL.match(sql), re.match(r'DELETE FROM "?(\w+)"?', sql)
+                    if im:  # keyed by table: resolved against the model's table (or its successor's) in gone()
+                        self.log_lines += 1
+                        for i in im.group(2).split(","):
+                            if i.strip():
+                                self.removed.setdefault(("table:" + im.group(1), int(i)), f"upgrade.log:{n}")
+                                self.where[("table:" + im.group(1), int(i))] = stage
+                        self._stage_del(stage, im.group(1), n, ids=im.group(2))
+                    elif dm:
                         self.pred.setdefault(dm.group(1), []).append((n, rows, stage))
                         self._stage_del(stage, dm.group(1), n, rows=rows)
                     if m.group(1) and n < len(lines) and LOG_SPLIT.match(lines[n]):
@@ -271,14 +285,6 @@ class Explain:
                 if m:
                     self.log_lines += 1
                     self.removed.setdefault((fam(m.group(2)), int(m.group(1))), f"upgrade.log:{n}")
-                m = LOG_SQLDEL.search(line)
-                if m:  # keyed by table: resolved against the model's table (or its successor's) in gone()
-                    self.log_lines += 1
-                    for i in m.group(3).split(","):
-                        if i.strip():
-                            self.removed.setdefault(("table:" + m.group(2), int(i)), f"upgrade.log:{n}")
-                            self.where[("table:" + m.group(2), int(i))] = stage
-                    self._stage_del(stage, m.group(2), n, ids=m.group(3))
         self.regular = regular_hits[0] if len(regular_hits) == 1 else None  # two inserts: ambiguous, explain nothing
         self.dropped, self.fates = set(), {}
         if analysis:
@@ -768,7 +774,18 @@ def check_counts(run, s, d, ex=None, renames=None):
         if not table_exists(s, table) or is_view(s, table):
             continue
         n = q(s, f'SELECT count(*) FROM "{table}"')[0][0]
-        if not n:
+        if not n:  # empty on the source: every target row is new and must be explained like any other new id
+            if (not table_exists(d, table) or is_view(d, table) or "id" not in columns(s, table)
+                    or "id" not in columns(d, table)):
+                continue
+            dids = {r[0] for r in q(d, f'SELECT id FROM "{table}"')}
+            if dids:
+                b, i, k = id_diff(ex, model, model, set(), dids)
+                if b:
+                    bad.append(f"{model}: 0 -> {len(dids)}: {b}")
+                if i:
+                    info.append(f"{model}: 0 -> {len(dids)}: {i}")
+                keys += k
             continue
         checked += 1
         tmodel, ttable = model, table
@@ -1032,9 +1049,7 @@ def check_files(run, s, d, src_fs, dst_fs, ex=None):
            f"{len(src_rows) - len(a)} in db)", bad, info, keys)
     for label, fs, recs in (("source", src_fs, a), ("migrated", dst_fs, b)):
         bad = []
-        for aid, (fname, checksum) in sorted(recs.items()):
-            if aid not in a:
-                continue
+        for aid, (fname, checksum) in sorted(recs.items()):  # every target file too, new rows included
             p = os.path.join(fs, fname)
             if not os.path.isfile(p):
                 bad.append(f"id={aid} {fname}: file missing")
@@ -1129,13 +1144,13 @@ def signed_re(signer):
 
 
 def read_access_rows(path):
-    """narrowings/widenings TSV: model, op|*, role uid|*, max records, reason
+    """narrowings/widenings TSV: model, op|*, role uid|uid@company|*, max records, reason
     -> ({(model, op, role): (max, reason)}, malformed rows). A duplicate key is malformed."""
     rows, bad = read_tsv(path, 5)
     out = {}
     for model, op, role, cap, reason in rows:
         key = (model, op, role)
-        if (op not in OPS + ("*",) or not (role == "*" or role.isdigit())
+        if (op not in OPS + ("*",) or not (role == "*" or re.fullmatch(r"\d+(@\d+)?", role))
                 or not cap.isdigit() or key in out):
             bad.append("/".join(key))
             continue
@@ -1157,8 +1172,9 @@ def read_widenings(path, signer=None):
 
 
 def access_row(rows, model, op, role):
-    """the most specific row for a cell: role, then op (exact before *)"""
-    keys = ((model, o, r) for r in (role, "*") for o in (op, "*"))
+    """the most specific row for a cell: role ("UID@CID", then UID, then *), then op (exact before *)"""
+    roles = (role, role.partition("@")[0], "*") if "@" in role else (role, "*")
+    keys = ((model, o, r) for r in roles for o in (op, "*"))
     return next((k for k in keys if k in rows), None)
 
 
@@ -1345,8 +1361,8 @@ def check_apikey_rows(run, s, d):
         return
     ver = q(d, "SELECT latest_version FROM ir_module_module WHERE name = 'base'")
     major = int(str(ver[0][0]).split(".")[0]) if ver and ver[0][0] else 0
-    sql = ("SELECT id, user_id, scope, expiration_date, index, md5(key) FROM res_users_apikeys "
-           "WHERE name <> 'rehearse-probe'")
+    # every key, the rehearsal's own probe key included: excluding by name would also hide a real key of that name
+    sql = "SELECT id, user_id, scope, expiration_date, index, md5(key) FROM res_users_apikeys"
     a = {r[0]: r[1:] for r in q(s, sql)}
     if major >= 20:
         a = {k: (v[0], v[1] if v[1] is not None else "rpc") + v[2:] for k, v in a.items()}

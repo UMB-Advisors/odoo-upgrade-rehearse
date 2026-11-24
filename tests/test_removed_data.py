@@ -203,6 +203,19 @@ class TestRemovedDataExplains(unittest.TestCase):
                                     f"INSERT INTO discuss_channel_member VALUES (10, 6, {OLD}), (11, 7, {OLD});", MERGE)
         self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["discuss.channel:6"]), r)
 
+    def test_multi_line_by_id_log_explains_only_its_ids(self):
+        # a logged DELETE by id over two lines deleted chat 9 (not on the source): chat 6 stays unexplained,
+        # whether the statement starts on the next line or is split inside it
+        tgt = (f"INSERT INTO discuss_channel VALUES (4, 'chat', {OLD}), (7, 'channel', {OLD});"
+               f"INSERT INTO discuss_channel_member VALUES (8, 4, {OLD}), (9, 4, {OLD}), (11, 7, {OLD});")
+        head = f"{T}DEBUG mig OpenUpgrade: 1 rows affected after 0:00:00.001 running"
+        for log in (head + "\n DELETE FROM discuss_channel WHERE id IN (9)\n",
+                    head + " DELETE FROM discuss_channel\n WHERE id IN (9)\n"):
+            r, _, _ = self.counts(CHAT, tgt, stage("mail") + log)
+            self.assertIn("discuss.channel:6", r["data"]["unexplained"], log)
+        r, _, _ = self.counts(CHAT, tgt, stage("mail") + head + " DELETE FROM discuss_channel\n WHERE id IN (6)\n")
+        self.assertNotIn("discuss.channel:6", r["data"]["unexplained"], r)
+
     def test_matrix_ids_line_uses_the_same_explanation(self):
         s, d = self.db(CHAT + ATT), self.db(CHAT_KEPT + ATT_KEPT)
         ex = self.explain(s, d, MERGE + stage("resource") + LUNCH)

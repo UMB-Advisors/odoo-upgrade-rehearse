@@ -58,12 +58,15 @@ BEGIN
   END LOOP;
   SELECT count(*) INTO n FROM ir_config_parameter
    WHERE key ~* '(token|secret|password|passwd|api[_.]?key|client[_.]?(id|secret)|refresh|credential|private[_.]?key|webhook)'
+     AND key !~* '[._]url$'  -- endpoints: the url check below
      AND value IS DISTINCT FROM 'rehearse-neutralized';
   IF n > 0 THEN bad := bad || format('credential parameters not replaced: %s', n); END IF;
   SELECT count(*) INTO n FROM res_users WHERE password IS NOT NULL;
   IF n > 0 THEN bad := bad || format('res_users.password set: %s', n); END IF;
   SELECT count(*) INTO n FROM ir_config_parameter
-   WHERE key ~* '[._]url$' AND key NOT IN ('report.url') AND value !~ '\.invalid(/|:|$)';
+   -- the URL's host must be a .invalid name: scheme://[userinfo@]host.invalid[:port], then a path, query or the end
+   WHERE key ~* '[._]url$' AND key NOT IN ('report.url')
+     AND value !~* '^[a-z][a-z0-9+.-]*://([^/?#@]*@)?[a-z0-9.-]*\.invalid(:[0-9]+)?([/?#]|$)';
   IF n > 0 THEN bad := bad || format('url parameters not on .invalid: %s', n); END IF;
   SELECT count(*) INTO n FROM ir_config_parameter WHERE key = 'web.base.url.freeze' AND value = 'True';
   IF n <> 1 THEN bad := bad || 'web.base.url not frozen'::text; END IF;

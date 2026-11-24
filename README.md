@@ -20,7 +20,8 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
 2. **Neutralization, checked.** `sql/neutralize-copy.sql` turns off what reaches the outside world:
    crons, mail servers (and their user and password), fetchmail, automations, queued jobs, payment providers
    (and their key, secret, token and webhook columns), IAP accounts, credential-looking
-   `ir.config_parameter` values, `*_url` parameters other than `report.url`, and password hashes. Token
+   `ir.config_parameter` values, `*_url` parameters other than `report.url` (their host must end up a
+   `.invalid` name), and password hashes. Token
    columns on records are nulled only for these: the Gmail and Outlook mail-server tokens, the Google and
    Microsoft calendar tokens, and any column ending in `refresh_token`. It also gives the copy a new
    `database.uuid`. `sql/neutralize-check.sql` then fails closed on anything left over.
@@ -37,19 +38,23 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    step first fails any module that is installed but missing from the addons path. Afterwards a failure
    list (`out/failures.json`) records every ERROR/CRITICAL line and every module not at the target series.
 4. **Parity** (`tools/parity_verify.py`), source copy against migrated copy:
-   - **Rows by id:** every model with rows, compared by id even when the count is unchanged.
+   - **Rows by id:** every model, compared by id even when the count is unchanged. A model empty on the
+     source is compared too: each row it has on the target is a new id that must be explained.
    - **Accounting:** posted debit, credit, balance and amount_currency per account, month, company and
      currency, plus each posted move's total.
    - **Stock:** each stock move's quantity, unit and state; quants; lots; BoM lines; units of measure.
    - **Audit:** messages and tracking values by id.
    - **Group membership:** users per group.
    - **Effective access:** each side's own ORM computes every (user, model, create/read/write/unlink)
-     cell, and the two sides are compared cell by cell.
+     cell, and the two sides are compared cell by cell. A user with several companies is probed in the
+     default context (all of them) and again with each company selected alone (role `UID@CID`).
    - **API keys:** a probe key made on the source authenticates on the target through XML-RPC and
-     `/json/2`, and a wrong key is refused. Existing key rows keep their owner, scope, expiry and hash.
+     `/json/2`, and a wrong key is refused. Every key row (the probe key's too) keeps its owner, scope,
+     expiry and hash.
    - **Company-dependent values:** read per company.
    - **Website:** published pages still answer 200, and restricted pages still refuse.
-   - **Files:** every stored attachment's file exists with its sha1.
+   - **Files:** every stored attachment's file exists with its sha1, on both sides, including
+     attachments the upgrade creates.
    - **Subscriptions** (OCA `subscription_oca`): unchanged.
 5. **Differences must be explained mechanically.** A gone or new id passes only if the upgrade log shows
    `-u` deleting or creating module data, or if an OpenUpgrade `removed_data.md` documents the deletion and
@@ -65,7 +70,7 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    quantity) and 9 (subscription date) change the migrated database or its filestore in place and revert
    it; the others run in a scratch copy. The proof is judged only when the untampered parity PASSes;
    otherwise the report says "not judged". The tampers are:
-   - a missing file
+   - a missing file (one whose `store_fname` has Odoo's own form, so the move stays in the filestore)
    - a changed stock quantity
    - a deleted posted journal item
    - a widened access row
@@ -81,7 +86,8 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    After the last tamper, the untampered verifier must PASS again. That also shows the in-place tampers
    were reverted.
 
-A run that boots a source image other than a dated build, or other than your gate file's `pin=` (with its
+A run that boots a source image other than a dated build (a `pin=` naming a floating tag such as
+`odoo:19.0` does not make it one), or other than your gate file's `pin=` (with its
 registry host, and its `@sha256:` digest if the pin carries one; pull a digest-pinned source image before
 the run, since the digest is read from the local image), is
 reported as **CONTROL, NOT A GATE**. So is a run whose gate check SQL cannot fail. It still gives a
@@ -132,7 +138,8 @@ Exit 0 means parity PASS and every requested proof held. Exit 1 means anything e
 argument or gate file, and nothing was started.
 
 Read `out/report.md` first, then `out/parity.txt`. The output lands in
-`~/.local/share/odoo-upgrade-rehearse/try1/out`, or under `REHEARSE_HOME` if you set it.
+`~/.local/share/odoo-upgrade-rehearse/rehearse-try1/out` (`PREFIX-LABEL`, with `--prefix` defaulting to
+`rehearse`), or under `REHEARSE_HOME` if you set it.
 
 Your own addons go on `--addons DIR[:DIR]` (ported code, target side) and `--src-addons DIR[:DIR]` (the
 code production runs today).
@@ -149,8 +156,9 @@ the header of `bin/odoo-upgrade-rehearse` for the exact rules.
 pin=odoo:19.0-20260723              # the source build production runs
 neutralize_sql=neutralize-mine.sql  # your integrations' credentials and endpoints
 neutralize_check_sql=check-mine.sql # must RAISE on a leftover (and on the raw copy)
-hook=hook.sh                        # defines hook(); your business checks after parity
-narrowings=narrowings.tsv           # documented access losses
+hook=hook.sh                        # defines hook(); your business checks after parity (a container
+                                    # it starts carries --label "$run_label", so cleanup removes it)
+narrowings=narrowings.tsv           # documented access losses (role: uid, uid@company or *)
 widenings=widenings.tsv             # access gains, each signed by...
 signer=jane.doe                     # ...this name: "decided-by: jane.doe 2026-11-23"
 pre_src_sql=fix-before-dump.sql     # data fixes production gets before its final dump

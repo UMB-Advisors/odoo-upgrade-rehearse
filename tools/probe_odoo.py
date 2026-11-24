@@ -15,7 +15,9 @@ REHEARSE_MODE = "snapshot": write a JSON snapshot to REHEARSE_OUT and roll back.
     exist with the same contract in both).
 
 Snapshot contents:
-  roles      every active user (except the superuser), plus the public user and each website's public user
+  roles      every active user (except the superuser), plus the public user and each website's public user;
+             a user with several companies also as "UID@CID", once per company, with only CID selected
+             (allowed_company_ids): UID alone is the default context, all of the user's companies
   models     every non-abstract, non-transient model backed by a table or SQL view,
              empty ones included (model-level access is what is compared on those).
              SQL views get record-level checks too: on 19->20 a view whose ids are
@@ -170,6 +172,12 @@ def snapshot():
             for wuid in env["website"].sudo().with_context(active_test=False).search([], order="id").user_id.ids:
                 if wuid not in roles:
                     roles.append(wuid)
+        # a user with several companies is also probed with each one selected alone ("UID@CID"): record rules
+        # see company_id/company_ids from the selection, and the default context (UID) is all of them, main first
+        for uid in list(roles):
+            cids = Users.browse(uid).company_ids.ids
+            if len(cids) > 1:
+                roles += [f"{uid}@{cid}" for cid in sorted(cids)]
         companies = env["res.company"].sudo().with_context(active_test=False).search([], order="id").ids
         cd_fields = []
         for m, f in (("product.template", "sale_delay"), ("product.product", "qty_available")):
@@ -197,17 +205,22 @@ def snapshot():
     t1 = time.time()
     access = {}
     role_groups = {}
-    for uid in roles:
+    for role in roles:
+        uid, _, cid = str(role).partition("@")
+        uid, ctx = int(uid), {"active_test": False}
         user = env["res.users"].sudo().with_context(active_test=False).browse(uid)
-        if not user.exists():
-            access[str(uid)] = "MISSING"
+        # a company the user lost on this side: the whole role is MISSING (the comparison FAILs it)
+        if not user.exists() or (cid and int(cid) not in user.company_ids.ids):
+            access[str(role)] = "MISSING"
             continue
-        role_groups[str(uid)] = sorted(user.all_group_ids.ids)
-        cells = access[str(uid)] = {}
+        if cid:
+            ctx["allowed_company_ids"] = [int(cid)]
+        role_groups[str(role)] = sorted(user.all_group_ids.ids)
+        cells = access[str(role)] = {}
         for name, ids in ids_by_model.items():
             row = cells[name] = {}
             for op in OPS:
-                M = env[name].with_user(uid).with_context(active_test=False)
+                M = env[name].with_user(uid).with_context(**ctx)
                 try:
                     with env.cr.savepoint():
                         acl = bool(M.browse().has_access(op))

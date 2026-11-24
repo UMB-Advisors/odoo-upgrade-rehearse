@@ -108,6 +108,36 @@ class TestArgs(Case):
         self.assertIn("mylab-rt-net", text_of(self.log))
 
 
+    def test_the_prefix_namespaces_the_default_paths(self):
+        for prefix in ("alice", "bob"):
+            subprocess.run([REHEARSE, "--label", "rt", "--prefix", prefix, "--dump", self.t + "/d.dump", "--filestore",
+                            self.t + "/f.tgz", "--from-image", SRC], capture_output=True, stdin=subprocess.DEVNULL,
+                           text=True, env=self.env)
+        home = os.path.join(self.t, ".local", "share", "odoo-upgrade-rehearse")
+        self.assertEqual(sorted(os.listdir(home)), ["alice-rt", "bob-rt"])
+        self.assertTrue(os.path.isfile(os.path.join(home, "alice-rt", "out", "rehearse.log")))
+
+    def test_cleanup_removes_only_this_runs_containers(self):
+        # docker stub: ps filters a container list as docker does (name= is a regex, label= exact), rm is logged
+        with open(os.path.join(self.t, "bin", "docker"), "w") as f:
+            f.write("#!/usr/bin/env bash\n"
+                    "if [ \"$1\" = ps ]; then shift; flt=\"\"\n"
+                    "  while [ $# -gt 0 ]; do [ \"$1\" = --filter ] && flt=$2; shift; done\n"
+                    "  while read -r name lab; do case $flt in\n"
+                    "    name=*) [[ /$name =~ ${flt#name=} || $name =~ ${flt#name=} ]] && echo \"$name\" ;;\n"
+                    "    label=*) [ \"$lab\" = \"${flt#label=}\" ] && echo \"$name\" ;; esac; done < \"$CONTAINERS\"\n"
+                    "elif [ \"$1\" = rm ]; then echo \"$*\" >> \"$STUB_LOG\"; fi\n")
+        containers = self.put("containers", "rehearse-a-hook-db rehearse.run=rehearse-a-hook\n"
+                                            "rehearse-a-hook-1 rehearse.run=rehearse-a\n")
+        script = (f"p=rehearse-a db=rehearse-a-db net=rehearse-a-net run_label=rehearse.run=rehearse-a work={self.t}/w\n"
+                  + function("cleanup") + "cleanup\n")
+        subprocess.run(["bash", "-c", script], capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                       env={**self.env, "CONTAINERS": containers})
+        removed = text_of(self.log).split()
+        self.assertIn("rehearse-a-hook-1", removed)
+        self.assertNotIn("rehearse-a-hook-db", removed)  # another run's (label a-hook) database
+
+
 class TestGateFile(Case):
     def test_a_valid_gate_file_is_the_recipe(self):
         g = self.gate(pre_src_sql=self.files["pre1"] + "," + self.files["pre2"], install="mod_a,mod_b", signer="jane.doe")
@@ -147,6 +177,16 @@ class TestGateFile(Case):
                         f"[ \"$1 $2\" = \"image inspect\" ] && [ -n \"{inspect}\" ] && {{ echo \"{inspect} \"; exit 0; }}\nexit 1\n")
             _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=pin))
             self.assertEqual("is not the gate pin's digest" in recipe, control, (inspect, recipe))
+
+    def test_a_pin_naming_a_floating_tag_is_a_control(self):
+        _, recipe, _ = self.rehearse("--gate-file", self.gate(pin="odoo:19.0"), src="odoo:19.0")
+        self.assertIn("CONTROL, NOT A GATE: source image odoo:19.0 is a floating tag", recipe)
+        pin = "odoo:19.0@sha256:" + "b" * 64  # a floating tag whose digest the pin fixes, and the local image has
+        with open(os.path.join(self.t, "bin", "docker"), "w") as f:
+            f.write("#!/usr/bin/env bash\necho \"$*\" >> \"$STUB_LOG\"\n"
+                    f"[ \"$1 $2\" = \"image inspect\" ] && {{ echo \"sha256:{'c' * 64} odoo@sha256:{'b' * 64} \"; exit 0; }}\nexit 1\n")
+        _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=pin), src="odoo:19.0")
+        self.assertNotIn("CONTROL", recipe)
 
     def assert_refused(self, gate_path, why):
         p, _, _ = self.rehearse("--gate-file", gate_path)
@@ -458,6 +498,37 @@ class TestCannotPassProof(unittest.TestCase):
     def test_a_proof_on_a_passing_baseline_is_held_or_not(self):
         self.assertEqual(self.verdict(0, 0), "held")
         self.assertEqual(self.verdict(0, 1), "DID NOT HOLD")
+
+    def tamper_1(self, name):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        fs = os.path.join(t, "w", "data", "filestore", "mig")
+        os.makedirs(os.path.join(fs, "ab"))
+        for rel, body in (("w/victim", "victim"), ("w/victim.rehearsebak", "an older backup"),
+                          ("w/data/filestore/mig/ab/" + "a" * 40, "content")):
+            with open(os.path.join(t, rel), "w") as f:
+                f.write(body)
+        stubs = (f"work={t}/w out={t}\n"
+                 f"psql_db() {{ case \"$*\" in *store_fname*) echo '7 {name}' ;; esac; return 0; }}\n"
+                 "proof_run() { [ -e \"$work/data/filestore/mig/ab/" + "a" * 40 + "\" ] || echo PROOF-SAW-IT-MISSING; }\n"
+                 "probe_tampers() { :; }; manifest_tampers() { :; }; removed_data_tampers() { :; }; verify() { :; }\n")
+        p = subprocess.run(["bash", "-c", stubs + function("cannot_pass") + "cannot_pass; echo rc=$?\n"],
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True)
+        files = {rel: text_of(os.path.join(t, rel)) if os.path.exists(os.path.join(t, rel)) else None
+                 for rel in ("w/victim", "w/victim.rehearsebak", "w/data/filestore/mig/ab/" + "a" * 40)}
+        return p.stdout, files
+
+    def test_tamper_1_never_moves_a_file_outside_the_filestore(self):
+        out, files = self.tamper_1("../../../victim")  # a store_fname from the copy
+        self.assertEqual(files["w/victim"], "victim", out)
+        self.assertEqual(files["w/victim.rehearsebak"], "an older backup", out)
+        self.assertNotIn("PROOF-SAW-IT-MISSING", out)
+        self.assertIn("rc=1", out)  # the proof cannot be run as asked: it does not hold
+
+    def test_tamper_1_moves_an_odoo_store_fname_aside_and_back(self):
+        out, files = self.tamper_1("ab/" + "a" * 40)
+        self.assertIn("PROOF-SAW-IT-MISSING", out)
+        self.assertEqual(files["w/data/filestore/mig/ab/" + "a" * 40], "content", out)
 
 
 class TestVerifierCli(unittest.TestCase):
