@@ -55,11 +55,11 @@ difference does not FAIL only when it is explained mechanically (class Explain):
           model_renames.tsv; or it is an attachment, message, follower or ON DELETE
           CASCADE child of a row explained that way
   new     created after the -u started (first upgrade.log timestamp) AND it has an xmlid
-          on the target, or hangs off (res_model/res_id, model/res_id, a cascade FK) a
-          target row that has one or is itself explained new; a mail.message also when
-          its author is module data (OdooBot). An ir.access row (new in 20) never by the
-          rows it hangs off; also when base 20.0 end-migration made it from custom 19 access
-          (Explain.migrated_access)
+          on the target, or hangs off (res_model/res_id, model/res_id: a message, attachment or
+          follower of a record) a target row that has one or is itself explained new; a mail.message
+          also when its author is module data (OdooBot). A cascade FK to module data is NOT an
+          owner (a copied row would pass). An ir.access row (new in 20) is also explained when base
+          20.0 end-migration made it from custom 19 access (Explain.migrated_access)
   changed an attachment of a binary field (res_field) whose owner record is module data
           (noupdate false), rewritten after the -u started
   split   a payment.method that payment 20.0.2.0 pre-migration copied for another provider
@@ -203,7 +203,8 @@ LOG_BASE13_POST = re.compile(r"module base: Running upgrade \[20\.0\.1\.3>\] pos
 LOG_SPLIT = re.compile(r"^\s*INSERT INTO payment_method \(id, provider_id,")
 # base 20.0 end-migration ir_access(): one ir.access per (group, model, domain) from custom 19 ACLs and record rules,
 # named after the 19 rows it came from
-LOG_BASE_END = re.compile(r"module base: Running upgrade \[\$?20\.0\.[\d.]+\] end-migration\s*$")
+LOG_BASE_END = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ \d+ INFO \S+ odoo\.modules\.migration: "
+                         r"module base: Running upgrade \[\$?20\.0\.[\d.]+\] end-migration\s*$")
 MIGRATED_ACCESS = re.compile(r"^Migrated from v19 \((.+)\)$")
 # OpenUpgrade's custom_record(): no xmlid, or only one of these modules'
 CUSTOM_XMLID_MODULES = ("__export__", "__custom__", "studio_customization")
@@ -310,6 +311,7 @@ class Explain:
         self.own = {"src": self._owners(s), "dst": self._owners(d)}
         self.cr = {"src": s, "dst": d}
         self.ids, self.rows, self.fks, self.memo_gone, self.memo_new, self.tmodel = {}, {}, {}, {}, {}, {}
+        self.refs = {}  # (side, family, id) -> (model, id) of the reference pair (res_model/res_id) the row hangs off, or None
         self.access_migrated = None  # ir.access id -> reason, for migrated_access()
         self.docs, self.doc_errors, self.doc_why, self.doc_used = removed_data or [], [], {}, {}
         self.doc_sets = {}  # doc path -> {set name: ids}, as computed for this database pair
@@ -438,12 +440,13 @@ class Explain:
         cols = ["id", "create_date" if "create_date" in have else "NULL",
                 "author_id" if "author_id" in have else "NULL"]
         cols += list(pair or ()) + [f'"{c}"' for c, _ in fks]
-        found = {}
+        found, refs = {}, {}
         if "id" in have:
             for r in q(cr, f'SELECT {", ".join(cols)} FROM "{table}" WHERE id = ANY(%s)', (want,)):
                 parents = []
                 if pair and r[3] and r[4]:
                     parents.append((r[3], r[4]))
+                    refs[r[0]] = (r[3], r[4])
                 for (c, ptable), v in zip(fks, r[3 + (2 if pair else 0):]):
                     pm = tmodel.get(ptable) or ("ir.actions.actions" if ptable.startswith("ir_act") else None)
                     if v and pm:
@@ -451,6 +454,7 @@ class Explain:
                 found[r[0]] = (r[1], r[2], parents)
         for i in want:
             self.rows[(side, fam(model), i)] = found.get(i, (None, None, []))
+            self.refs[(side, fam(model), i)] = refs.get(i)
 
     def gone(self, model, rid, depth=0):
         """reason a source id may be absent on the target, or None"""
@@ -530,40 +534,115 @@ class Explain:
                 return self.split_of[rid]
         return None
 
+    def _access_origins(self):
+        """the source's active ir.model.access and the custom ir.rule that base 20.0 ir_access() reads, as
+        {(model, name): [{"kind", "custom", "groups" {id or None}, "domain", "perms" "crud"}]}, and the groups
+        that imply each group id (all_implied_by_ids)"""
+        mods = ", ".join(f"'{m}'" for m in CUSTOM_XMLID_MODULES)
+        perm = lambda r: "".join(c for c, v in zip("crud", r) if v)
+        origins = {}
+        for aid, model, name, gid, p, custom in [(r[0], r[1], r[2], r[3], perm(r[4:8]), r[8]) for r in q(self.s, f"""
+                SELECT a.id, m.model, a.name, a.group_id, a.perm_create, a.perm_read, a.perm_write, a.perm_unlink,
+                       a.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access'
+                                    AND res_id IS NOT NULL AND module NOT IN ({mods}))
+                  FROM ir_model_access a JOIN ir_model m ON m.id = a.model_id WHERE a.active""")]:
+            origins.setdefault((model, name), []).append(
+                {"kind": "acl", "custom": custom, "groups": {gid}, "domain": None, "perms": p})
+        rules = {}
+        for rid, model, name, dom, p in [(r[0], r[1], r[2], r[3], perm(r[4:8])) for r in q(self.s, f"""
+                SELECT r.id, m.model, COALESCE(r.name, 'ir.rule,' || r.id), r.domain_force,
+                       r.perm_create, r.perm_read, r.perm_write, r.perm_unlink
+                  FROM ir_rule r JOIN ir_model m ON m.id = r.model_id
+                 WHERE r.active AND (r.perm_create OR r.perm_read OR r.perm_write OR r.perm_unlink)
+                   AND r.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.rule'
+                                    AND res_id IS NOT NULL AND module NOT IN ({mods}))""")]:
+            rules[rid] = {"kind": "rule", "custom": True, "groups": set(), "domain": dom, "perms": p}
+            origins.setdefault((model, name), []).append(rules[rid])
+        for rid, gid in q(self.s, "SELECT rule_group_id, group_id FROM rule_group_rel"):
+            if rid in rules:
+                rules[rid]["groups"].add(gid)
+        for r in rules.values():
+            r["groups"] = r["groups"] or {None}
+        implied_by = {}  # group id -> ids of the groups that imply it, transitively (not itself)
+        if table_exists(self.s, "res_groups_implied_rel"):
+            direct = collections.defaultdict(set)
+            for gid, hid in q(self.s, "SELECT gid, hid FROM res_groups_implied_rel"):
+                direct[hid].add(gid)
+            for g in direct:
+                seen, todo = set(), list(direct[g])
+                while todo:
+                    x = todo.pop()
+                    if x not in seen:
+                        seen.add(x)
+                        todo += direct.get(x, ())
+                implied_by[g] = seen - {g}
+        return origins, implied_by
+
+    @staticmethod
+    def _origin_names(text, known):
+        """the origin names a 'Migrated from v19 (...)' text lists, as a list of names that all exist in KNOWN (a name
+        may itself contain ', '), or None when no split of it names only known origins"""
+        tokens = text.split(", ")
+
+        def split(i):
+            if i == len(tokens):
+                return []
+            for j in range(len(tokens), i, -1):
+                if ", ".join(tokens[i:j]) in known:
+                    rest = split(j)
+                    if rest is not None:
+                        return [", ".join(tokens[i:j])] + rest
+            return None
+        return split(0) if len(tokens) <= 40 else None
+
     def migrated_access(self, rid):
-        """an owner-less target ir.access row that base 20.0 end-migration ir_access() made from custom 19 access:
-        the log shows that stage; the name is 'Migrated from v19 (ORIGINS)' and every origin is the name of an
-        active source ir.model.access or ir.rule on the row's model, at least one of them custom (OpenUpgrade's
-        custom_record: no xmlid outside __export__/__custom__/studio_customization); and the row is the only, or
-        lowest, owner-less row for its (group, model, domain), as ir_access() makes one per key. Its group_id and
-        model_id are references, never an owner: nothing else explains an owner-less ir.access row."""
+        """an owner-less target ir.access row that base 20.0 end-migration ir_access() made from custom 19 access.
+        The log shows that stage, and the row is derived from the origin rows it names (never from its name alone):
+        - its name is 'Migrated from v19 (ORIGINS)' and every origin is an active source ir.model.access, or a custom
+          active ir.rule, on the row's model; at least one is custom (OpenUpgrade's custom_record: no xmlid outside
+          __export__/__custom__/studio_customization);
+        - its group is a group of an origin (an ACL's group, a rule's groups), a group that implies one of them, or,
+          for an origin with no group, no group or base.group_everyone;
+        - its domain is the domain_force of an origin rule, or empty when an origin ACL (or a rule with no domain) is
+          the source of an unrestricted row;
+        - each of its operations (c r u d) is a permission of an origin that supplies that group-and-domain shape;
+        - it is the only, or lowest, owner-less row for its (group, model, domain), as ir_access() makes one per key.
+        Its group_id and model_id are references, never an owner: nothing else explains an owner-less ir.access row."""
         if self.access_migrated is None:
             self.access_migrated = {}
-            if (self.base_end is None or not table_exists(self.s, "ir_model_access") or not table_exists(self.s, "ir_rule")
-                    or not table_exists(self.d, "ir_access")):
+            if (self.base_end is None or not all(table_exists(self.s, t) for t in ("ir_model_access", "ir_rule", "rule_group_rel"))
+                    or not table_exists(self.d, "ir_access") or "operation" not in columns(self.d, "ir_access")):
                 return None
-            mods = ", ".join(f"'{m}'" for m in CUSTOM_XMLID_MODULES)
-            origins = {}  # (model, name) -> custom?
-            for t, xm in (("ir_model_access", "ir.model.access"), ("ir_rule", "ir.rule")):
-                for model, name, custom in q(self.s, f"""SELECT m.model, a.name, a.id NOT IN (SELECT res_id FROM ir_model_data
-                        WHERE model = '{xm}' AND res_id IS NOT NULL AND module NOT IN ({mods}))
-                        FROM {t} a JOIN ir_model m ON m.id = a.model_id WHERE a.active"""):
-                    origins[(model, name)] = origins.get((model, name), False) or custom
+            origins, implied_by = self._access_origins()
+            everyone = {r[0] for r in q(self.d, "SELECT res_id FROM ir_model_data WHERE model = 'res.groups' "
+                                                 "AND module = 'base' AND name = 'group_everyone'")}
             first = {}
-            for aid, name, model, key in q(self.d, """SELECT a.id, a.name, m.model, ROW(a.group_id, a.model_id, a.domain)::text
-                    FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id"""):
+            for aid, name, model, gid, dom, op, key in q(self.d, """SELECT a.id, a.name, m.model, a.group_id, a.domain, a.operation,
+                    ROW(a.group_id, a.model_id, a.domain)::text FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id"""):
                 if self.owner("dst", "ir.access", aid):
                     continue
                 mm = MIGRATED_ACCESS.match(name or "")
-                names = mm.group(1).split(", ") if mm else []
-                if key in first or not names or any((model, n) not in origins for n in names) \
-                        or not any(origins[(model, n)] for n in names):
+                known = {n for (m, n) in origins if m == model}
+                names = self._origin_names(mm.group(1), known) if mm else None
+                recs = [r for n in names or () for r in origins[(model, n)]]
+                if key in first or not recs or not any(r["custom"] for r in recs) or not self._access_derives(
+                        recs, gid, dom, op or "", implied_by, everyone):
                     first.setdefault(key, aid)
                     continue
                 first[key] = aid
                 self.access_migrated[aid] = (f"migrated by base end-migration from custom 19 access on {model} "
                                              f"({mm.group(1)}; upgrade.log:{self.base_end})")
         return self.access_migrated.get(rid)
+
+    @staticmethod
+    def _access_derives(recs, gid, dom, op, implied_by, everyone):
+        """the row (group GID, domain DOM, operations OP) is what ir_access() makes from the origin rows RECS"""
+        def reaches(r):
+            return gid in r["groups"] or any(g is not None and gid in implied_by.get(g, ()) for g in r["groups"]) \
+                or (None in r["groups"] and (gid is None or gid in everyone))
+        shape = [r for r in recs if reaches(r) and (r["domain"] == dom if dom is not None
+                                                     else r["kind"] == "acl" or not r["domain"])]
+        return bool(op) and all(c in "crud" for c in op) and all(any(c in r["perms"] for r in shape) for c in op)
 
     def _same_image(self, kept, aid):
         """target attachment AID has the res_field and checksum of an attachment of source payment.method KEPT"""
@@ -595,12 +674,12 @@ class Explain:
                 why = f"{o[0][0]} data created by -u"
             elif model == "ir.access":
                 why = self.migrated_access(rid)
-            elif depth < 5:
-                for pm, pid in parents:
-                    po = self.owner("dst", pm, pid)
-                    if po or (not self.alive("src", pm, pid) and self.new(pm, pid, depth + 1)):
-                        why = f"created by -u on {(po[0][0] + ' record ') if po else 'new '}{pm} {pid}"
-                        break
+            elif depth < 5 and self.refs.get(("dst", fam(model), rid)):
+                # a row hangs off module data only through its (res_model, res_id) pair: a cascade FK is no owner
+                pm, pid = self.refs[("dst", fam(model), rid)]
+                po = self.owner("dst", pm, pid)
+                if po or (not self.alive("src", pm, pid) and self.new(pm, pid, depth + 1)):
+                    why = f"created by -u on {(po[0][0] + ' record ') if po else 'new '}{pm} {pid}"
             if why is None and model == "mail.message" and author and self.owner("dst", "res.partner", author):
                 why = f"written by -u, author {self.owner('dst', 'res.partner', author)[0][0]} partner {author}"
         self.memo_new[key] = why

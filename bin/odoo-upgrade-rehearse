@@ -73,7 +73,9 @@
 # deleted, a kept company-dependent value changed), tampers 13-14 what OpenUpgrade's removed_data.md files
 # explain (the same row with its stage's deletes not logged, an owner-less row deleted outside any
 # documented predicate), tamper 15 the rows of a model only the target has (an owner-less copy of a module
-# ir.access row added): each must be listed as unexplained.
+# ir.access row added), tamper 16 a copy of a row whose cascade FK points at module data, tamper 17 a forged
+# 'Migrated from v19 (<custom ACL>)' row for another group (SKIP when the source has no custom ACL): each must
+# be listed as unexplained.
 # Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
 # longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
 # anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
@@ -91,7 +93,7 @@ while [ $# -gt 0 ]; do
     --pg-image) pgimage=$2; shift 2 ;; --from-image) srcimage=$2; shift 2 ;; --src-addons) srcaddons=$2; shift 2 ;;
     --cannot-pass-proof) proof=1; shift ;; --gate-file) gatefile=$2; shift 2 ;; --analysis) analysis=$2; shift 2 ;;
     --prefix) prefix=$2; shift 2 ;; --memory) memory=$2; shift 2 ;;
-    -h|--help) sed -n 2,81p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,83p "$0"; exit 0 ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -169,7 +171,7 @@ dated='^odoo:[0-9]+\.[0-9]+-[0-9]{8}$'
 # the source image is fixed: an official dated build, a digest, a mirror's dated build the gate pins, or the gate
 # pin's digest, matched. With a pin, only the pin can fix it: a source digest under a floating pin fixes the
 # rehearsal's image, not the one production pulls by that tag
-pinned=0 c=$(canon "$srcimage")
+pinned=0 pindigest=0 c=$(canon "$srcimage")
 [ -z "$g_pin" ] && [[ $c =~ $dated || $srcimage == *@sha256:* ]] && pinned=1
 if [ -n "$g_pin" ]; then
   if [ "$c" = "$(canon "$g_pin")" ]; then [[ ${c##*/} =~ $dated ]] && pinned=1
@@ -177,7 +179,7 @@ if [ -n "$g_pin" ]; then
   if [[ $g_pin == *@sha256:* ]]; then  # the local image must be that digest (its id or one of its repo digests)
     pd=${g_pin##*@}
     ids=" $(docker image inspect --format '{{.Id}} {{range .RepoDigests}}{{.}} {{end}}' "$srcimage" 2>/dev/null) "
-    if [[ $ids == *" $pd "* || $ids == *"@$pd "* ]]; then pinned=1
+    if [[ $ids == *" $pd "* || $ids == *"@$pd "* ]]; then pinned=1 pindigest=1
     else control+=("source image $srcimage is not the gate pin's digest $pd"); fi
   fi
 fi
@@ -228,11 +230,30 @@ gate_pin_files() {  # private, hashed copies of every file the gate names; the r
   cat "$out/gate-files.txt"
 }
 if [ -n "$gatefile" ]; then gate_pin_files || { echo "ABORT: cannot copy the gate file's files"; exit 1; }; fi
+die() { echo "ABORT: $*"; exit 1; }
+# every container runs by image id, resolved once here: a tag that is moved while the rehearsal runs cannot change
+# which build the checks and the stages see (an image not local is pulled once, as a first `docker run` would)
+resolve_image() {  # resolve_image REF -> sha256:<id>
+  local i _ try
+  for try in 1 2; do
+    read -r i _ < <(docker image inspect --format '{{.Id}}' "$1" 2>/dev/null)
+    [[ $i =~ ^sha256:[0-9a-f]{64}$ ]] && { echo "$i"; return 0; }
+    [ $try = 1 ] && { docker pull "$1" >/dev/null 2>&1 || true; }
+  done
+  return 1
+}
+image_id=$(resolve_image "$image") || die "image $image cannot be resolved to an id"
+srcimage_id=$(resolve_image "$srcimage") || die "image $srcimage cannot be resolved to an id"
+if [[ $g_pin == *@sha256:* ]]; then  # the pin's digest, checked again on the id the run uses
+  ids=" $(docker image inspect --format '{{.Id}} {{range .RepoDigests}}{{.}} {{end}}' "$srcimage_id" 2>/dev/null) "
+  [[ $ids == *" ${g_pin##*@} "* || $ids == *"@${g_pin##*@} "* ]] || [ $pindigest = 0 ] || die "image $srcimage is no longer the gate pin's digest"
+fi
 for img in "$image" "$srcimage"; do  # a dated tag must hold the build it names
   c=$(canon "$img"); c=${c##*/}  # a mirror's dated tag is checked too
   if [[ $c =~ $dated ]]; then
     want=${c#odoo:}; want=${want/-/.}
-    got=$(docker run --rm --name "$p-dpkg" --memory "$memory" --network none --entrypoint dpkg-query "$img" -W -f '${Version}' odoo 2>/dev/null)
+    ref=$image_id; [ "$img" = "$image" ] || ref=$srcimage_id
+    got=$(docker run --rm --name "$p-dpkg" --memory "$memory" --network none --entrypoint dpkg-query "$ref" -W -f '${Version}' odoo 2>/dev/null)
     [ "$got" = "$want" ] || { echo "ABORT: image $img holds odoo ${got:-unknown}, expected $want"; exit 1; }
   fi
 done
@@ -246,7 +267,6 @@ stage() {  # stage NAME cmd... ; records wall-clock seconds
   return $rc
 }
 psql_db() { docker exec -i -e LC_ALL=C "$db" psql -X -q -U odoo -v ON_ERROR_STOP=1 -d "$@"; }
-die() { echo "ABORT: $*"; exit 1; }
 
 # addons mounts: target side (mounts/apath) and source side (smounts/sapath)
 addon_mounts() {  # addon_mounts PREFIX DIRS -> sets am (mount args) and ap (addons path)
@@ -286,7 +306,7 @@ egress_guard() {  # the network must deny external DNS/TCP and the host before a
   read -r subnet gw < <(docker network inspect -f "$f" "$net")
   ours=$(docker network inspect -f '{{range .Containers}}{{.IPv4Address}} {{end}}' "$net")
   docker run --rm --name "$p-egress" --network "$net" --memory "$memory" -v "$here/tools:/t:ro" \
-    --entrypoint python3 "$image" /t/egress_guard.py "$subnet" "${gw:-none}" "$ours"
+    --entrypoint python3 "$image_id" /t/egress_guard.py "$subnet" "${gw:-none}" "$ours"
 }
 restore() {
   docker cp "$dump" "$db:/tmp/src.dump" &&
@@ -324,11 +344,11 @@ preflight() {  # every module installed in the dump must be on the addons path
   psql_db src -At -F' ' -c "SELECT name, latest_version FROM ir_module_module WHERE state = 'installed' ORDER BY 1" \
     > "$out/installed-src.txt" || return 1
   docker run --rm --name "$p-preflight" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${mounts[@]}" \
-    "${pv[@]}" -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$image" /t/preflight_modules.py \
+    "${pv[@]}" -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$image_id" /t/preflight_modules.py \
     "$apath" "$to" /out/installed-src.txt "${pa[@]}" || return 1
   [ "$from" = "$to" ] && [ -z "$srcaddons" ] && return 0  # the source side must also find every installed module in its own code
   docker run --rm --name "$p-preflight" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${smounts[@]}" \
-    -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$srcimage" /t/preflight_modules.py \
+    -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$srcimage_id" /t/preflight_modules.py \
     "$sapath" "$from" /out/installed-src.txt
 }
 clone() {
@@ -339,7 +359,7 @@ cron_state() {  # crons that are active right now (names only)
   psql_db "$1" -A -F' | ' -c "SELECT id, cron_name AS cron, active FROM ir_cron WHERE active ORDER BY id"
 }
 upgrade() {
-  odoo_run "$p-odoo" "$image" "${odoo_args[@]}" "${ou_args[@]}" --addons-path="$apath" -d mig -u all ${install:+-i "$install"} \
+  odoo_run "$p-odoo" "$image_id" "${odoo_args[@]}" "${ou_args[@]}" --addons-path="$apath" -d mig -u all ${install:+-i "$install"} \
     --stop-after-init --no-http --log-level=info > "$out/upgrade.log" 2>&1
   local rc=$?; echo "upgrade exit $rc"; echo "$rc" > "$out/upgrade.rc"; return $rc
 }
@@ -358,7 +378,7 @@ verify() {  # verify TAG [DSTDB] -> exit code of the verifier (filestore is alwa
   [ -z "$g_widenings" ] || { acc+=(-v "$g_widenings:/gate/widenings.tsv:ro"); aa+=(--widenings /gate/widenings.tsv); }
   [ -z "$g_signer" ] || aa+=(--signer "$g_signer")
   docker run --rm --name "$p-verify" --network "$net" --memory "$memory" -v "$here/tools:/t:ro" -v "$work/data/filestore:/fs:ro" \
-    -v "$out:/out" "${an[@]}" "${rd[@]}" "${acc[@]}" --user "$(id -u):$(id -g)" --entrypoint python3 "$srcimage" /t/parity_verify.py \
+    -v "$out:/out" "${an[@]}" "${rd[@]}" "${acc[@]}" --user "$(id -u):$(id -g)" --entrypoint python3 "$srcimage_id" /t/parity_verify.py \
     --upgrade-log "${UPGRADE_LOG:-/out/upgrade.log}" ${an:+--analysis /an} ${rd:+--removed-data /ou} "${aa[@]}" \
     --src-dsn "host=$db dbname=src user=odoo password=odoo" --dst-dsn "host=$db dbname=${2:-mig} user=odoo password=odoo" \
     --src-filestore /fs/src --dst-filestore /fs/mig --json "/out/parity-$1.json" \
@@ -380,7 +400,7 @@ odoo_shell() {  # odoo_shell DB IMAGE SIDE PREAMBLE : run probe_odoo.py inside `
 keygen() {  # the probe API key, on the neutralized src, before mig is cloned from it
   chmod 700 "$work/secret"
   rm -f "$work/secret"/*
-  odoo_shell src "$srcimage" src "REHEARSE_MODE = 'keygen'; REHEARSE_SECRET = '/secret'" > "$out/keygen.log" 2>&1 || return 1
+  odoo_shell src "$srcimage_id" src "REHEARSE_MODE = 'keygen'; REHEARSE_SECRET = '/secret'" > "$out/keygen.log" 2>&1 || return 1
   grep "REHEARSE-PROBE" "$out/keygen.log"
   [ -s "$work/secret/key" ] && [ -s "$work/secret/uid" ] && chmod 600 "$work/secret"/*
 }
@@ -442,8 +462,8 @@ tamper_probe() {  # tamper_probe NAME orm|http SQL CHECK : one tamper in its own
   scratch proof mig || return 1
   echo "   SQL: $3"
   if psql_db proof -c "$3"; then
-    if [ "$2" = orm ]; then snapshot proof "$image" dst "/out/probe-$1.json" /out/probe-src.json || rc=1
-    else http_side proof "$image" dst "$1"; http_healthy "$out/http-$1.json" || rc=1; fi
+    if [ "$2" = orm ]; then snapshot proof "$image_id" dst "/out/probe-$1.json" /out/probe-src.json || rc=1
+    else http_side proof "$image_id" dst "$1"; http_healthy "$out/http-$1.json" || rc=1; fi
   else rc=1; fi
   drop_scratch proof
   [ $rc = 0 ] || { echo "tamper $1: could not prepare"; return 1; }
@@ -486,8 +506,8 @@ db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no
   psql_db postgres -c "DROP DATABASE IF EXISTS proof"
   return $ok
 }
-manifest_tampers() {  # tampers 10-12 and 15: what the id explanations cover must not hide a real loss or addition
-  local bad=0 pid aid c m f cid rid v t nid
+manifest_tampers() {  # tampers 10-12 and 15-17: what the id explanations cover must not hide a real loss or addition
+  local bad=0 pid aid c m f cid rid v t nid aname mmodel gid xg mid
   pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
       SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
   if [ -n "$pid" ] && [ -n "$(psql_db src -At -c "SELECT id FROM res_partner WHERE id = $pid")" ]; then
@@ -532,6 +552,48 @@ manifest_tampers() {  # tampers 10-12 and 15: what the id explanations cover mus
           INSERT INTO ir_access SELECT * FROM planted" || bad=$((bad + 1))
     else echo "-- tamper 15: no module-owned ir.access row"; bad=$((bad + 1)); fi
   else echo "-- tamper 15: SKIP, ir.access is not a model only the target has"; fi
+  # a cascade FK is no owner: a copy of a row (made now, no xmlid) whose foreign key points at module data
+  local spec tbl col pmodel cmodel
+  rid=""
+  for spec in "account_tax_repartition_line tax_id account.tax account.tax.repartition.line" \
+              "resource_calendar_attendance calendar_id resource.calendar resource.calendar.attendance"; do
+    read -r tbl col pmodel cmodel <<< "$spec"
+    [ "$(psql_db src -At -c "SELECT to_regclass('$tbl') IS NOT NULL" < /dev/null)" = t ] || continue
+    [ "$(psql_db mig -At -c "SELECT to_regclass('$tbl') IS NOT NULL" < /dev/null)" = t ] || continue
+    rid=$(psql_db mig -At -c "SELECT min(c.id) FROM \"$tbl\" c JOIN ir_model_data d ON d.model = '$pmodel' AND d.res_id = c.\"$col\"
+        JOIN ir_module_module mm ON mm.name = d.module AND mm.state = 'installed'" < /dev/null)
+    [ -n "$rid" ] && break
+  done
+  if [ -n "$rid" ]; then
+    nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM \"$tbl\"")
+    echo "-- tamper 16: add $cmodel $nid, a copy of row $rid ($col points at module data) without an xmlid, in a scratch copy"
+    db_tamper planted-cascade-child "counts: rows per model" "$cmodel:$nid" "CREATE TEMP TABLE planted AS
+        SELECT * FROM \"$tbl\" WHERE id = $rid; UPDATE planted SET id = $nid, create_date = now() AT TIME ZONE 'UTC';
+        INSERT INTO \"$tbl\" SELECT * FROM planted" || bad=$((bad + 1))
+  else echo "-- tamper 16: SKIP, no row whose cascade FK points at module data in a table both sides have"; fi
+  # a forged name: 'Migrated from v19 (<a custom source ACL>)' on a group that ACL and its implied-by groups exclude
+  if [ "$(psql_db mig -At -c "SELECT to_regclass('ir_access') IS NOT NULL")" = t ]; then
+    IFS=$'\t' read -r aname mmodel gid < <(psql_db src -At -F $'\t' -c "SELECT a.name, m.model, a.group_id FROM ir_model_access a
+        JOIN ir_model m ON m.id = a.model_id WHERE a.active AND a.group_id IS NOT NULL AND a.name NOT LIKE '%,%'
+        AND a.name NOT LIKE '%''%' AND a.perm_read
+        AND a.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access' AND res_id IS NOT NULL
+                         AND module NOT IN ('__export__', '__custom__', 'studio_customization')) ORDER BY a.id LIMIT 1")
+    if [ -n "$aname" ]; then
+      xg=$(psql_db src -At -c "SELECT g.id FROM res_groups g WHERE g.id <> $gid AND g.id NOT IN (
+          WITH RECURSIVE r(id) AS (SELECT gid FROM res_groups_implied_rel WHERE hid = $gid
+            UNION SELECT i.gid FROM res_groups_implied_rel i JOIN r ON i.hid = r.id) SELECT id FROM r)
+          AND NOT EXISTS (SELECT 1 FROM ir_model_data d WHERE d.model = 'res.groups' AND d.res_id = g.id AND d.name = 'group_everyone')
+          ORDER BY g.id DESC LIMIT 1")
+      nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM ir_access")
+      mid=$(psql_db mig -At -c "SELECT id FROM ir_model WHERE model = '$mmodel'")
+      if [ -n "$xg" ] && [ -n "$nid" ] && [ -n "$mid" ] && [ -z "$(psql_db mig -At -c "SELECT 1 FROM ir_access WHERE group_id = $xg AND model_id = $mid AND domain IS NULL")" ]; then
+        echo "-- tamper 17: add ir.access $nid 'Migrated from v19 ($aname)' for group $xg, which that ACL's group $gid does not give, in a scratch copy"
+        db_tamper forged-migrated-name "counts: rows per model" "ir.access:$nid" "INSERT INTO ir_access (id, model_id, group_id, create_uid, write_uid,
+            name, operation, domain, active, create_date, write_date) VALUES ($nid, $mid, $xg, 1, 1, 'Migrated from v19 ($aname)', 'r', NULL, true,
+            now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')" || bad=$((bad + 1))
+      else echo "-- tamper 17: no free group or model for a forged row"; bad=$((bad + 1)); fi
+    else echo "-- tamper 17: SKIP, the source has no custom ACL to forge a name from"; fi
+  else echo "-- tamper 17: SKIP, ir.access is not a model the target has"; fi
   echo "manifest tampers not FAILing as required: $bad"
   return $bad
 }
@@ -711,14 +773,14 @@ if [ -n "$presql" ]; then stage pre-src-sql pre_src_sql || die "pre-src-sql fail
 stage preflight preflight || verdict=1
 stage keygen keygen || die "probe API key not created"
 stage clone clone || die "clone failed"
-stage probe-src probe_side src src "$srcimage" src || verdict=1
+stage probe-src probe_side src src "$srcimage_id" src || verdict=1
 echo "-- crons active before -u:"; cron_state mig | tee "$out/crons-before-u.txt"
 stage upgrade upgrade || verdict=1
 stage failure-list failure_list || verdict=1
 reactivated=$(psql_db mig -At -c "SELECT count(*) FROM ir_cron WHERE active" 2>/dev/null)
 echo "-- crons active after -u, before re-neutralize: ${reactivated:-?}"; cron_state mig > "$out/crons-after-u.txt" 2>&1
 stage neutralize-mig neutralize mig || die "mig is not neutralized after -u: nothing else may read or boot it"
-stage probe-mig probe_side mig mig "$image" dst /out/probe-src.json || verdict=1
+stage probe-mig probe_side mig mig "$image_id" dst /out/probe-src.json || verdict=1
 stage verify verify run > "$out/parity.txt" 2>&1; vrc=$?
 cat "$out/parity.txt"; [ $vrc -eq 0 ] || verdict=1
 if [ "$proof" = 1 ]; then stage cannot-pass-proof cannot_pass || verdict=1; fi
@@ -744,7 +806,7 @@ chmod -R go-rwx "$out"  # probe JSON is written by container processes with thei
   urc=$(cat "$out/upgrade.rc" 2>/dev/null)
   if [ "$urc" = 0 ]; then echo "- upgrade exit 0, parity $(tail -1 "$out/parity.txt")"
   else echo "- upgrade exit $urc, parity n/a: upgrade did not complete (raw: $(tail -1 "$out/parity.txt"))"; fi
-  echo "- images: target $image $(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || echo unresolved); source $srcimage $(docker image inspect --format '{{.Id}}' "$srcimage" 2>/dev/null || echo unresolved)"
+  echo "- images: target $image $image_id; source $srcimage $srcimage_id"
   echo "- recipe: install ${install:-none}; hook $([ -n "$g_hook" ] && awk -F'\t' '/^hook-gate\t/{print "rc " $3}' "$out/timings.tsv" | grep . || echo none)"
   if [ "$proof" = 1 ]; then echo "- cannot-pass proof: $(proof_verdict)"; fi
   if [ ${#control[@]} = 0 ]; then echo "- verdict $([ $verdict = 0 ] && echo PASS || echo FAIL), total ${total}s"

@@ -178,6 +178,25 @@ class TestGateFile(Case):
             _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=pin))
             self.assertEqual("is not the gate pin's digest" in recipe, control, (inspect, recipe))
 
+    def test_containers_run_by_image_id_not_by_tag(self):
+        # #10: a tag moved after the checks must not change what runs. The tag resolves to an id once, and the dated-build
+        # check, like every later container, runs that id
+        ident = "sha256:" + "e" * 64
+        with open(os.path.join(self.t, "bin", "docker"), "w") as f:
+            f.write("#!/usr/bin/env bash\necho \"$*\" >> \"$STUB_LOG\"\n"
+                    f"[ \"$1 $2\" = \"image inspect\" ] && {{ echo {ident}; exit 0; }}\n"
+                    "[ \"$1\" = network ] && [ \"$2\" = create ] && exit 0\nexit 1\n")
+        self.rehearse()
+        log = text_of(self.log)
+        self.assertIn(f"dpkg-query {ident} ", log)
+        self.assertNotIn(f"dpkg-query {SRC} ", log)
+        # and no later stage starts a container from the tag
+        script = text_of(REHEARSE)
+        for n, line in enumerate(script.splitlines(), 1):
+            if re.search(r'"\$(src)?image"', line):
+                self.assertFalse(re.search(r"docker run|--entrypoint|odoo_run|odoo_shell|snapshot |http_side |probe_side ", line),
+                                 f"bin line {n} runs a container by tag: {line.strip()}")
+
     def test_a_pin_naming_a_floating_tag_is_a_control(self):
         _, recipe, _ = self.rehearse("--gate-file", self.gate(pin="odoo:19.0"), src="odoo:19.0")
         self.assertIn("CONTROL, NOT A GATE: source image odoo:19.0 is a floating tag", recipe)
@@ -370,7 +389,7 @@ class TestVerifyArgs(unittest.TestCase):
         g = ("g_narrowings=/abs/n.tsv g_widenings=/abs/w.tsv g_signer=jane.doe" if gate
              else "g_narrowings= g_widenings= g_signer=")
         script = (f'docker() {{ printf "%s\\n" "$@" > {t}/args; }}\n' + function("verify") +
-                  f"\nhere={REPO} ou= out={t} work={t} p=x-rt db=x-rt-db srcimage=img memory=6g an=() {g}\nverify run\n")
+                  f"\nhere={REPO} ou= out={t} work={t} p=x-rt db=x-rt-db srcimage_id=img memory=6g an=() {g}\nverify run\n")
         subprocess.run(["bash", "-c", script], capture_output=True, stdin=subprocess.DEVNULL, text=True)
         return text_of(os.path.join(t, "args")).splitlines()
 

@@ -227,41 +227,102 @@ class TestManifestClassification(unittest.TestCase):
         self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
         self.assertIn("created by -u", self.info(res)[0]["detail"])
 
-    ACL_SRC = ("CREATE TABLE ir_model_access (id int PRIMARY KEY, name text, model_id int, group_id int, active bool);"
-               "CREATE TABLE ir_rule (id int PRIMARY KEY, name text, model_id int, active bool);"
-               "INSERT INTO ir_model_access VALUES (5, 'custom acl', 1, 7, true), (6, 'module acl', 1, 7, true);"
-               "INSERT INTO ir_rule VALUES (8, 'custom rule', 1, true), (9, 'old rule', 1, false);"
+    ACL_SRC = ("CREATE TABLE ir_model_access (id int PRIMARY KEY, name text, model_id int, group_id int, active bool,"
+               " perm_create bool, perm_read bool, perm_write bool, perm_unlink bool);"
+               "CREATE TABLE ir_rule (id int PRIMARY KEY, name text, model_id int, active bool, domain_force text,"
+               " perm_create bool, perm_read bool, perm_write bool, perm_unlink bool);"
+               "CREATE TABLE rule_group_rel (rule_group_id int, group_id int);"
+               "CREATE TABLE res_groups_implied_rel (gid int, hid int);"
+               # custom acl: group 7 reads and writes; module acl: group 7 reads; custom rule: group 7 writes under [x]
+               "INSERT INTO ir_model_access VALUES (5, 'custom acl', 1, 7, true, false, true, true, false),"
+               " (6, 'module acl', 1, 7, true, false, true, false, false);"
+               "INSERT INTO ir_rule VALUES (8, 'custom rule', 1, true, '[x]', false, false, true, false),"
+               " (9, 'old rule', 1, false, '[y]', false, false, true, false);"
+               "INSERT INTO rule_group_rel VALUES (8, 7);"
+               "INSERT INTO res_groups_implied_rel VALUES (9, 7), (10, 7);"  # groups 9 and 10 imply group 7
                "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.model.access', 6, 'mod', 'acl'),"
                " ('ir.model.access', 5, '__export__', 'acl5');")
     GROUPS = ("INSERT INTO ir_model (model, transient) VALUES ('res.groups', false);"
               "CREATE TABLE res_groups (id int PRIMARY KEY, create_date timestamp);"
-              f"INSERT INTO res_groups VALUES (7, {OLD});"
+              f"INSERT INTO res_groups VALUES (7, {OLD}), (8, {OLD}), (9, {OLD}), (10, {OLD});"
               "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('res.groups', 7, 'base', 'group_user');")
     ACL_DST = (GROUPS + "INSERT INTO ir_model (model, transient) VALUES ('ir.access', false);"
                "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.access', 1, 'mod', 'access_one');"
                "CREATE TABLE ir_access (id int PRIMARY KEY, name text, group_id int REFERENCES res_groups ON DELETE CASCADE,"
-               " model_id int, domain text, create_date timestamp);"
+               " model_id int, domain text, operation text, create_date timestamp);"
                "INSERT INTO ir_access VALUES"
-               f" (1, 'module access', 7, 1, NULL, {NEW}),"
-               f" (10, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', {NEW}),"
-               f" (11, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', {NEW}),"  # a second row for one key
-               f" (12, 'Migrated from v19 (module acl)', 7, 1, NULL, {NEW}),"  # no custom origin
-               f" (14, 'Migrated from v19 (custom acl, old rule)', 7, 1, '[y]', {NEW}),"  # an inactive origin
-               f" (13, 'module access', 7, 1, NULL, {NEW});")  # a copy of a module row without its xmlid
+               f" (1, 'module access', 7, 1, NULL, 'r', {NEW}),"
+               f" (10, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', 'u', {NEW}),"
+               f" (11, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', 'u', {NEW}),"  # a second row for one key
+               f" (12, 'Migrated from v19 (module acl)', 7, 1, NULL, 'r', {NEW}),"  # no custom origin
+               f" (14, 'Migrated from v19 (custom acl, old rule)', 7, 1, '[y]', 'u', {NEW}),"  # an inactive origin
+               f" (13, 'module access', 7, 1, NULL, 'r', {NEW}),"  # a copy of a module row without its xmlid
+               f" (15, 'Migrated from v19 (custom acl)', 8, 1, NULL, 'r', {NEW}),"  # forged: a group no origin names or implies
+               f" (16, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[forged]', 'u', {NEW}),"  # forged: no origin has this domain
+               f" (17, 'Migrated from v19 (custom acl)', 10, 1, NULL, 'd', {NEW}),"  # forged: no origin permits unlink
+               f" (18, 'Migrated from v19 (custom acl)', 9, 1, NULL, 'r', {NEW});")  # group 9 implies the ACL's group 7
     BASE_END = ("2026-11-14 20:00:20,000 1 INFO mig odoo.modules.migration: module base: Running upgrade [$20.0.1.3] "
                 "end-migration\n")
 
     def test_ir_access_rows_only_from_custom_19_access_are_explained(self):
         # ir.access is new in 20: module rows created by -u and rows base end-migration made from custom 19 ACLs and
-        # rules are INFO; a duplicate, a module-only or inactive origin, or a row hanging off a module group FAIL
+        # rules are INFO; a duplicate, a module-only or inactive origin, a row hanging off a module group, or a row
+        # that its origins do not derive (group, domain or operation) FAIL
         res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST, self.BASE_END)
         r = self.line(res, "rows per model")
         self.assertEqual((r["status"], r["data"]["unexplained"]),
-                         ("FAIL", ["ir.access:11", "ir.access:12", "ir.access:13", "ir.access:14"]), res)
-        self.assertIn("migrated by base end-migration from custom 19 access on x.thing", self.info(res)[0]["detail"])
+                         ("FAIL", [f"ir.access:{i}" for i in (11, 12, 13, 14, 15, 16, 17)]), res)
+        detail = " ".join(i["detail"] for i in self.info(res))
+        self.assertIn("migrated by base end-migration from custom 19 access on x.thing", detail)
         res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST)  # no end-migration stage in the log: nothing was migrated
         self.assertEqual(self.line(res, "rows per model")["data"]["unexplained"],
-                         ["ir.access:10", "ir.access:11", "ir.access:12", "ir.access:13", "ir.access:14"], res)
+                         [f"ir.access:{i}" for i in (10, 11, 12, 13, 14, 15, 16, 17, 18)], res)
+
+    def test_a_forged_migrated_from_v19_name_does_not_explain_a_row(self):
+        # B1: the name alone explains nothing. Each forged row names real custom origins, and each differs from what
+        # they derive in exactly one respect: group, domain, operation
+        for fake in ("(15, 'Migrated from v19 (custom acl)', 8, 1, NULL, 'r')",              # unrelated group
+                     "(15, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[forged]', 'u')",  # foreign domain
+                     "(15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'd')",              # unlink: no origin has it
+                     "(15, 'Migrated from v19 (custom acl)', 7, 1, '[x]', 'r')",             # a rule's domain, ACL-only origin
+                     "(15, 'Migrated from v19 (custom rule)', 7, 1, NULL, 'u')"):            # a rule-only origin gives no unrestricted row
+            dst = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0] + f"INSERT INTO ir_access VALUES {fake[:-1]}, {NEW});"
+            res = self.counts(self.GROUPS + self.ACL_SRC, dst, self.BASE_END)
+            self.assertEqual(self.line(res, "rows per model")["data"]["unexplained"], ["ir.access:15"], (fake, res))
+        ok = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0] \
+            + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});"
+        self.assertEqual(self.line(self.counts(self.GROUPS + self.ACL_SRC, ok, self.BASE_END), "rows per model")["status"],
+                         "PASS")  # the derivable twin of the forged rows
+
+    def test_a_log_line_that_only_ends_like_the_base_stage_does_not_start_it(self):
+        # B5: the stage line is anchored to the migration logger; a message that merely ends with its text is not it
+        for line in ("note: module base: Running upgrade [$20.0.1.3] end-migration\n",
+                     "2026-11-14 20:00:20,000 1 INFO mig some.other.logger: module base: Running upgrade [$20.0.1.3] end-migration\n"):
+            res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST, line)
+            self.assertIn("ir.access:10", self.line(res, "rows per model")["data"]["unexplained"], (line, res))
+
+    def test_an_origin_name_with_a_comma_is_split_by_the_names_the_source_has(self):
+        # B4: 'Migrated from v19 (a, b)' may be one origin named 'a, b'; it is explained when the split names real origins
+        src = (self.GROUPS + self.ACL_SRC).replace("'custom acl'", "'custom, acl'")
+        dst = self.ACL_DST.replace("custom rule, custom acl", "custom rule, custom, acl").replace("(custom acl)", "(custom, acl)")
+        res = self.counts(src, dst, self.BASE_END)
+        un = self.line(res, "rows per model")["data"]["unexplained"]
+        self.assertNotIn("ir.access:10", un, res)
+        self.assertNotIn("ir.access:18", un, res)
+        res = self.counts(src, dst.replace("custom rule, custom, acl", "custom rule, other, acl"), self.BASE_END)
+        self.assertIn("ir.access:10", self.line(res, "rows per model")["data"]["unexplained"], res)  # 'other' is no origin
+
+    def test_a_cascade_fk_to_module_data_is_no_owner_of_a_new_row(self):
+        # B2: a new owner-less row whose cascade FK points at module data (an ir.filters row with action_id on a module
+        # action) FAILs; a (model, res_id) message of module data stays explained
+        src = f"INSERT INTO x_thing VALUES (1, {OLD});"
+        parent = (f"INSERT INTO x_thing VALUES (1, {OLD}), (9, {NEW});"
+                  "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 9, 'mod', 'nine');")
+        res = self.counts(src, parent + f"INSERT INTO x_child VALUES (5, 9, {NEW});")
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.child:5"]), res)
+        res = self.counts(src, parent)  # without the child: the module row is INFO
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
 
     RENAMED = ("INSERT INTO ir_model (model, transient) VALUES ('x.old', false), ('x.new', false);"
                "CREATE TABLE x_new (id int PRIMARY KEY, create_date timestamp);")
