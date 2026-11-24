@@ -38,8 +38,9 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    step first fails any module that is installed but missing from the addons path. Afterwards a failure
    list (`out/failures.json`) records every ERROR/CRITICAL line and every module not at the target series.
 4. **Parity** (`tools/parity_verify.py`), source copy against migrated copy:
-   - **Rows by id:** every model, compared by id even when the count is unchanged. A model empty on the
-     source is compared too: each row it has on the target is a new id that must be explained.
+   - **Rows by id:** every model the source registers, compared by id even when the count is unchanged. A
+     model empty on the source is compared too: each row it has on the target is a new id that must be
+     explained.
    - **Accounting:** posted debit, credit, balance and amount_currency per account, month, company and
      currency, plus each posted move's total.
    - **Stock:** each stock move's quantity, unit and state; quants; lots; BoM lines; units of measure.
@@ -106,6 +107,9 @@ verdict, but that verdict does not prove the build your production runs.
 - **Known limitation:** the company-dependent check reads values per record, and does not yet consult the
   id explanations. A record the upgrade deletes on purpose therefore shows up there as "missing", even
   when the counts line explains it.
+- **Known limitation: models new on the target.** The row comparison walks the models the source
+  registers. A model that only the target has (one the new version adds) is not compared by id, so rows the
+  upgrade adds to it, explained or not, are not checked.
 - **Known limitation: removed and merged models.** `tools/model_renames.tsv` lists 19.0 models that 20.0
   removes (`-`: `account.group`, `product.template.attribute.exclusion`, `stock.scrap`) and models merged
   into a successor (`res.bank` into `res.partner.bank`). A removed model's rows, and a merged model's rows
