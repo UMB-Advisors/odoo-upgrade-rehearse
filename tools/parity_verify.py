@@ -9,8 +9,9 @@ Runs anywhere psycopg2 is importable (the odoo images ship it).
         --json out.json
 
 Checks implemented today (each reports PASS/FAIL):
-  counts       rows per model with >0 rows on the source, compared by id even when the count
-               is unchanged (documented exclusions only;
+  counts       rows per model, compared by id even when the count is unchanged: every model the
+               source registers, and every model only the target registers (all its rows are new
+               ids) (documented exclusions only;
                SQL-view report models are skipped: their rows are computed, not stored)
   accounting   posted debit/credit/balance per account per month; posted move count;
                amount_total per posted move
@@ -56,7 +57,9 @@ difference does not FAIL only when it is explained mechanically (class Explain):
   new     created after the -u started (first upgrade.log timestamp) AND it has an xmlid
           on the target, or hangs off (res_model/res_id, model/res_id, a cascade FK) a
           target row that has one or is itself explained new; a mail.message also when
-          its author is module data (OdooBot)
+          its author is module data (OdooBot). An ir.access row (new in 20) never by the
+          rows it hangs off; also when base 20.0 end-migration made it from custom 19 access
+          (Explain.migrated_access)
   changed an attachment of a binary field (res_field) whose owner record is module data
           (noupdate false), rewritten after the -u started
   split   a payment.method that payment 20.0.2.0 pre-migration copied for another provider
@@ -198,6 +201,12 @@ LOG_REGULAR = re.compile(r"^INSERT INTO res_groups_users_rel \(uid, gid\) SELECT
 LOG_RUNNING = re.compile(r"OpenUpgrade: (\d+) rows affected after \S+ running\s*$")
 LOG_BASE13_POST = re.compile(r"module base: Running upgrade \[20\.0\.1\.3>\] post-migration\s*$")
 LOG_SPLIT = re.compile(r"^\s*INSERT INTO payment_method \(id, provider_id,")
+# base 20.0 end-migration ir_access(): one ir.access per (group, model, domain) from custom 19 ACLs and record rules,
+# named after the 19 rows it came from
+LOG_BASE_END = re.compile(r"module base: Running upgrade \[\$?20\.0\.[\d.]+\] end-migration\s*$")
+MIGRATED_ACCESS = re.compile(r"^Migrated from v19 \((.+)\)$")
+# OpenUpgrade's custom_record(): no xmlid, or only one of these modules'
+CUSTOM_XMLID_MODULES = ("__export__", "__custom__", "studio_customization")
 REF_PAIRS = {"ir.attachment": ("res_model", "res_id"), "mail.message": ("model", "res_id"),
              "mail.followers": ("res_model", "res_id")}
 
@@ -227,7 +236,7 @@ class Explain:
         self.where, self.pred, self.split_rows, self.split_line, self.split_of = {}, {}, 0, None, {}
         self.staged = {}  # (module, table) -> {"ids": ids deleted by id, "rows": predicate rows, "line": first line}
         self.regular = None  # (line, rows, group_user_regular, group_user, group_system ids) of the logged insert
-        regular_hits, base13 = [], False
+        regular_hits, base13, self.base_end = [], False, None
         lines = []
         if log and os.path.isfile(log):
             with open(log, errors="replace") as f:
@@ -240,6 +249,8 @@ class Explain:
                 m = LOG_STAGE.search(line)
                 if m:
                     stage, base13 = f"{m.group(1)} {m.group(2)}", bool(LOG_BASE13_POST.search(line))
+                    if self.base_end is None and LOG_BASE_END.search(line):
+                        self.base_end = n
                 m = LOG_RUNNING.search(line)
                 if m and base13:
                     sql = []
@@ -299,6 +310,7 @@ class Explain:
         self.own = {"src": self._owners(s), "dst": self._owners(d)}
         self.cr = {"src": s, "dst": d}
         self.ids, self.rows, self.fks, self.memo_gone, self.memo_new, self.tmodel = {}, {}, {}, {}, {}, {}
+        self.access_migrated = None  # ir.access id -> reason, for migrated_access()
         self.docs, self.doc_errors, self.doc_why, self.doc_used = removed_data or [], [], {}, {}
         self.doc_sets = {}  # doc path -> {set name: ids}, as computed for this database pair
         self._documented()
@@ -518,6 +530,41 @@ class Explain:
                 return self.split_of[rid]
         return None
 
+    def migrated_access(self, rid):
+        """an owner-less target ir.access row that base 20.0 end-migration ir_access() made from custom 19 access:
+        the log shows that stage; the name is 'Migrated from v19 (ORIGINS)' and every origin is the name of an
+        active source ir.model.access or ir.rule on the row's model, at least one of them custom (OpenUpgrade's
+        custom_record: no xmlid outside __export__/__custom__/studio_customization); and the row is the only, or
+        lowest, owner-less row for its (group, model, domain), as ir_access() makes one per key. Its group_id and
+        model_id are references, never an owner: nothing else explains an owner-less ir.access row."""
+        if self.access_migrated is None:
+            self.access_migrated = {}
+            if (self.base_end is None or not table_exists(self.s, "ir_model_access") or not table_exists(self.s, "ir_rule")
+                    or not table_exists(self.d, "ir_access")):
+                return None
+            mods = ", ".join(f"'{m}'" for m in CUSTOM_XMLID_MODULES)
+            origins = {}  # (model, name) -> custom?
+            for t, xm in (("ir_model_access", "ir.model.access"), ("ir_rule", "ir.rule")):
+                for model, name, custom in q(self.s, f"""SELECT m.model, a.name, a.id NOT IN (SELECT res_id FROM ir_model_data
+                        WHERE model = '{xm}' AND res_id IS NOT NULL AND module NOT IN ({mods}))
+                        FROM {t} a JOIN ir_model m ON m.id = a.model_id WHERE a.active"""):
+                    origins[(model, name)] = origins.get((model, name), False) or custom
+            first = {}
+            for aid, name, model, key in q(self.d, """SELECT a.id, a.name, m.model, ROW(a.group_id, a.model_id, a.domain)::text
+                    FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id"""):
+                if self.owner("dst", "ir.access", aid):
+                    continue
+                mm = MIGRATED_ACCESS.match(name or "")
+                names = mm.group(1).split(", ") if mm else []
+                if key in first or not names or any((model, n) not in origins for n in names) \
+                        or not any(origins[(model, n)] for n in names):
+                    first.setdefault(key, aid)
+                    continue
+                first[key] = aid
+                self.access_migrated[aid] = (f"migrated by base end-migration from custom 19 access on {model} "
+                                             f"({mm.group(1)}; upgrade.log:{self.base_end})")
+        return self.access_migrated.get(rid)
+
     def _same_image(self, kept, aid):
         """target attachment AID has the res_field and checksum of an attachment of source payment.method KEPT"""
         r = q(self.d, "SELECT res_field, checksum FROM ir_attachment WHERE id = %s", (aid,))
@@ -546,6 +593,8 @@ class Explain:
             o = self.owner("dst", model, rid)
             if o:
                 why = f"{o[0][0]} data created by -u"
+            elif model == "ir.access":
+                why = self.migrated_access(rid)
             elif depth < 5:
                 for pm, pid in parents:
                     po = self.owner("dst", pm, pid)
@@ -766,7 +815,7 @@ def check_counts(run, s, d, ex=None, renames=None):
     models = q(s, "SELECT model FROM ir_model WHERE NOT transient ORDER BY model")
     renames = renames or {}
     bad, info, keys = [], [], []
-    checked = 0
+    checked, compared = 0, set()  # compared: target tables a source model's line already covers
     for (model,) in models:
         if model in COUNT_EXCLUDE:
             continue
@@ -789,6 +838,7 @@ def check_counts(run, s, d, ex=None, renames=None):
             if (not table_exists(d, ttable) or is_view(d, ttable) or "id" not in columns(s, table)
                     or "id" not in columns(d, ttable)):
                 continue
+            compared.add(ttable)
             dids = {r[0] for r in q(d, f'SELECT id FROM "{ttable}"')}
             if dids:
                 b, i, k = id_diff(ex, model, tmodel, set(), dids)
@@ -815,6 +865,7 @@ def check_counts(run, s, d, ex=None, renames=None):
                 info.append(f"{model}: {n} -> merged into {succ} (model_renames.tsv)")
                 continue
             tmodel, ttable = succ, succ.replace(".", "_")
+        compared.add(ttable)
         m = q(d, f'SELECT count(*) FROM "{ttable}"')[0][0]
         label = f"{model}: {n} -> {m}" + (f" (at {tmodel})" if tmodel != model else "")
         if "id" not in columns(s, table) or "id" not in columns(d, ttable):
@@ -826,6 +877,32 @@ def check_counts(run, s, d, ex=None, renames=None):
         sids = {r[0] for r in q(s, f'SELECT id FROM "{table}"')}
         dids = {r[0] for r in q(d, f'SELECT id FROM "{ttable}"')}
         b, i, k = id_diff(ex, model, tmodel, sids - dids, dids - sids)
+        if b:
+            bad.append(f"{label}: {b}")
+        if i:
+            info.append(f"{label}: {i}")
+        keys += k
+    # models only the target registers (new in the target version, or successors no source line covers):
+    # every target row is a new id and must be explained like any other
+    known = {r[0] for r in models}
+    for (model,) in q(d, "SELECT model FROM ir_model WHERE NOT transient ORDER BY model"):
+        table = model.replace(".", "_")
+        if (model in known or model in COUNT_EXCLUDE or table in compared or not table_exists(d, table)
+                or is_view(d, table)):
+            continue
+        m = q(d, f'SELECT count(*) FROM "{table}"')[0][0]
+        if not m:
+            continue
+        checked += 1
+        label = f"{model}: new on the target, 0 -> {m}"
+        if "id" not in columns(d, table):
+            bad.append(label + " (no id column)")
+            keys.append(f"{model}:*")
+            continue
+        sids = ({r[0] for r in q(s, f'SELECT id FROM "{table}"')}  # a table the source has without registering it
+                if table_exists(s, table) and "id" in columns(s, table) else set())
+        dids = {r[0] for r in q(d, f'SELECT id FROM "{table}"')}
+        b, i, k = id_diff(ex, model, model, sids - dids, dids - sids)
         if b:
             bad.append(f"{label}: {b}")
         if i:

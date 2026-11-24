@@ -72,7 +72,8 @@
 # Tampers 10-12 guard what the id explanations cover (an owner-less partner deleted, a live attachment
 # deleted, a kept company-dependent value changed), tampers 13-14 what OpenUpgrade's removed_data.md files
 # explain (the same row with its stage's deletes not logged, an owner-less row deleted outside any
-# documented predicate): each must be listed as unexplained.
+# documented predicate), tamper 15 the rows of a model only the target has (an owner-less copy of a module
+# ir.access row added): each must be listed as unexplained.
 # Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
 # longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
 # anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
@@ -90,7 +91,7 @@ while [ $# -gt 0 ]; do
     --pg-image) pgimage=$2; shift 2 ;; --from-image) srcimage=$2; shift 2 ;; --src-addons) srcaddons=$2; shift 2 ;;
     --cannot-pass-proof) proof=1; shift ;; --gate-file) gatefile=$2; shift 2 ;; --analysis) analysis=$2; shift 2 ;;
     --prefix) prefix=$2; shift 2 ;; --memory) memory=$2; shift 2 ;;
-    -h|--help) sed -n 2,80p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,81p "$0"; exit 0 ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -485,8 +486,8 @@ db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no
   psql_db postgres -c "DROP DATABASE IF EXISTS proof"
   return $ok
 }
-manifest_tampers() {  # tampers 10-12: what the id explanations cover must not hide a real loss
-  local bad=0 pid aid c m f cid rid v t
+manifest_tampers() {  # tampers 10-12 and 15: what the id explanations cover must not hide a real loss or addition
+  local bad=0 pid aid c m f cid rid v t nid
   pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
       SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
   if [ -n "$pid" ] && [ -n "$(psql_db src -At -c "SELECT id FROM res_partner WHERE id = $pid")" ]; then
@@ -518,6 +519,19 @@ manifest_tampers() {  # tampers 10-12: what the id explanations cover must not h
     tamper_probe changed-kept-company-field orm "UPDATE \"$t\" SET \"$f\" = coalesce(\"$f\", '{}'::jsonb) || jsonb_build_object('$cid', $v + 97) WHERE id = $rid" "" &&
       listed changed-kept-company-field "company-dependent: other company_dependent fields" "$m.$f company $cid" || bad=$((bad + 1))
   else echo "-- tamper 12: no numeric kept company-dependent value in a jsonb column"; bad=$((bad + 1)); fi
+  # a row of a model only the target has: a copy of a module-owned ir.access row, made now, with no xmlid
+  if [ "$(psql_db mig -At -c "SELECT to_regclass('ir_access') IS NOT NULL")" = t ] &&
+     [ "$(psql_db src -At -c "SELECT to_regclass('ir_access') IS NULL")" = t ]; then
+    rid=$(psql_db mig -At -c "SELECT min(a.id) FROM ir_access a JOIN ir_model_data d ON d.model = 'ir.access'
+        AND d.res_id = a.id JOIN ir_module_module mm ON mm.name = d.module AND mm.state = 'installed'")
+    nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM ir_access")
+    if [ -n "$rid" ] && [ -n "$nid" ]; then
+      echo "-- tamper 15: add ir.access $nid, a copy of module row $rid without its xmlid, in a scratch copy"
+      db_tamper planted-target-only-row "counts: rows per model" "ir.access:$nid" "CREATE TEMP TABLE planted AS
+          SELECT * FROM ir_access WHERE id = $rid; UPDATE planted SET id = $nid, create_date = now() AT TIME ZONE 'UTC';
+          INSERT INTO ir_access SELECT * FROM planted" || bad=$((bad + 1))
+    else echo "-- tamper 15: no module-owned ir.access row"; bad=$((bad + 1)); fi
+  else echo "-- tamper 15: SKIP, ir.access is not a model only the target has"; fi
   echo "manifest tampers not FAILing as required: $bad"
   return $bad
 }

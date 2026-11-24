@@ -210,6 +210,59 @@ class TestManifestClassification(unittest.TestCase):
                               "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 9, 'mod', 'nine');")
         self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
 
+    FRESH = ("INSERT INTO ir_model (model, transient) VALUES ('x.fresh', false), ('x.wizard', true);"
+             "CREATE TABLE x_fresh (id int PRIMARY KEY, create_date timestamp);"
+             "CREATE TABLE x_wizard (id int PRIMARY KEY, create_date timestamp);")
+
+    def test_rows_of_a_model_only_the_target_has_are_compared(self):
+        # x.fresh is a model the source does not register: every target row is a new id, explained or FAIL
+        res = self.counts("", self.FRESH + f"INSERT INTO x_fresh VALUES (8, {OLD}), (9, {NEW});"
+                                           f"INSERT INTO x_wizard VALUES (1, {NEW});"
+                                           "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.fresh', 9, 'mod', 'nine');")
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.fresh:8"]), res)
+        self.assertIn("x.fresh: new on the target", r["detail"])
+        res = self.counts("", self.FRESH + f"INSERT INTO x_fresh VALUES (9, {NEW});"
+                                           "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.fresh', 9, 'mod', 'nine');")
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+        self.assertIn("created by -u", self.info(res)[0]["detail"])
+
+    ACL_SRC = ("CREATE TABLE ir_model_access (id int PRIMARY KEY, name text, model_id int, group_id int, active bool);"
+               "CREATE TABLE ir_rule (id int PRIMARY KEY, name text, model_id int, active bool);"
+               "INSERT INTO ir_model_access VALUES (5, 'custom acl', 1, 7, true), (6, 'module acl', 1, 7, true);"
+               "INSERT INTO ir_rule VALUES (8, 'custom rule', 1, true), (9, 'old rule', 1, false);"
+               "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.model.access', 6, 'mod', 'acl'),"
+               " ('ir.model.access', 5, '__export__', 'acl5');")
+    GROUPS = ("INSERT INTO ir_model (model, transient) VALUES ('res.groups', false);"
+              "CREATE TABLE res_groups (id int PRIMARY KEY, create_date timestamp);"
+              f"INSERT INTO res_groups VALUES (7, {OLD});"
+              "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('res.groups', 7, 'base', 'group_user');")
+    ACL_DST = (GROUPS + "INSERT INTO ir_model (model, transient) VALUES ('ir.access', false);"
+               "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.access', 1, 'mod', 'access_one');"
+               "CREATE TABLE ir_access (id int PRIMARY KEY, name text, group_id int REFERENCES res_groups ON DELETE CASCADE,"
+               " model_id int, domain text, create_date timestamp);"
+               "INSERT INTO ir_access VALUES"
+               f" (1, 'module access', 7, 1, NULL, {NEW}),"
+               f" (10, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', {NEW}),"
+               f" (11, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', {NEW}),"  # a second row for one key
+               f" (12, 'Migrated from v19 (module acl)', 7, 1, NULL, {NEW}),"  # no custom origin
+               f" (14, 'Migrated from v19 (custom acl, old rule)', 7, 1, '[y]', {NEW}),"  # an inactive origin
+               f" (13, 'module access', 7, 1, NULL, {NEW});")  # a copy of a module row without its xmlid
+    BASE_END = ("2026-11-14 20:00:20,000 1 INFO mig odoo.modules.migration: module base: Running upgrade [$20.0.1.3] "
+                "end-migration\n")
+
+    def test_ir_access_rows_only_from_custom_19_access_are_explained(self):
+        # ir.access is new in 20: module rows created by -u and rows base end-migration made from custom 19 ACLs and
+        # rules are INFO; a duplicate, a module-only or inactive origin, or a row hanging off a module group FAIL
+        res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST, self.BASE_END)
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]),
+                         ("FAIL", ["ir.access:11", "ir.access:12", "ir.access:13", "ir.access:14"]), res)
+        self.assertIn("migrated by base end-migration from custom 19 access on x.thing", self.info(res)[0]["detail"])
+        res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST)  # no end-migration stage in the log: nothing was migrated
+        self.assertEqual(self.line(res, "rows per model")["data"]["unexplained"],
+                         ["ir.access:10", "ir.access:11", "ir.access:12", "ir.access:13", "ir.access:14"], res)
+
     RENAMED = ("INSERT INTO ir_model (model, transient) VALUES ('x.old', false), ('x.new', false);"
                "CREATE TABLE x_new (id int PRIMARY KEY, create_date timestamp);")
 
