@@ -1,0 +1,5 @@
+# Access widenings (parity_verify.py --widenings; the gate file's widenings=).
+# A cell (role, model, op) that gains access on the migrated copy FAILs unless a row covers it AND
+# the row is signed: its reason ends with "decided-by: SIGNER YYYY-MM-DD", SIGNER being the gate's signer=.
+# An unsigned row excuses nothing; the FAIL stays and an INFO line lists the cell with the row.
+# Columns (tab-separated): model	op (create|read|write|unlink|*)	role (user id on YOUR copy|*)	max records	reason

@@ -1,0 +1,349 @@
+"""parity_verify's id classification against a real PostgreSQL.
+
+What -u removes or adds on purpose is INFO; everything else still FAILs:
+- a gone id is explained only if it is module data (xmlid of an installed module) AND upgrade.log
+  shows -u deleting it, or it hangs off (res_model/res_id, cascade FK) a row explained that way;
+  owner-less ids and module ids the log does not show deleted FAIL;
+- a new id is explained only if -u created it (after the first log timestamp) and it, or the
+  record it hangs off, is module data; a mail.message also when its author is module data;
+- an attachment with new content is explained only for module data with noupdate false;
+- a uom rename is explained only as listed in expected_renames.tsv;
+- a company-dependent field is SKIP only if the target lacks it AND an upgrade_analysis lists it as DEL.
+
+Needs REHEARSE_TEST_PG = a libpq DSN of a throwaway server whose user may CREATE DATABASE
+(tests/run-tests.sh, as CI runs it); DB-free tests run anyway."""
+import os
+import sys
+import tempfile
+import unittest
+import uuid
+
+DSN = os.environ.get("REHEARSE_TEST_PG")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+
+import parity_verify as pv  # noqa: E402
+
+META = ("CREATE TABLE ir_module_module (id serial, name text, state text);"
+        "INSERT INTO ir_module_module (name, state) VALUES ('mod', 'installed'), ('base', 'installed'), ('gone', 'uninstalled');"
+        "CREATE TABLE ir_model_data (id serial, model text, res_id int, module text, name text, noupdate bool);"
+        "CREATE TABLE ir_model (id serial, model text, transient bool);"
+        "INSERT INTO ir_model (model, transient) VALUES ('x.thing', false), ('x.child', false);"
+        "CREATE TABLE x_thing (id int PRIMARY KEY, create_date timestamp);"
+        "CREATE TABLE x_child (id int PRIMARY KEY, thing_id int REFERENCES x_thing ON DELETE CASCADE, create_date timestamp);")
+OLD, NEW = "'2026-01-01 00:00:00'", "'2026-11-14 20:00:05'"
+LOG_HEAD = "2026-11-14 20:00:00,000 1 INFO mig odoo.modules.loading: loading 1 modules...\n"
+
+
+def unlink(model, ids):
+    return f"2026-11-14 20:00:10,000 1 INFO mig odoo.models.unlink: User #1 deleted {model} records with IDs: {ids}\n"
+
+
+@unittest.skipUnless(DSN, "REHEARSE_TEST_PG not set (needs a throwaway PostgreSQL)")
+class TestManifestClassification(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import psycopg2
+        cls.pg = psycopg2
+        admin = psycopg2.connect(DSN)
+        admin.autocommit = True
+        cls.admin, cls.dbs = admin, []
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        with cls.admin.cursor() as cr:
+            for db in cls.dbs:
+                cr.execute(f'DROP DATABASE IF EXISTS "{db}"')
+        cls.admin.close()
+
+    def db(self, sql):
+        name = "t_" + uuid.uuid4().hex[:12]
+        with self.admin.cursor() as cr:
+            cr.execute(f'CREATE DATABASE "{name}"')
+        self.dbs.append(name)
+        conn = self.pg.connect(DSN + f" dbname={name}")
+        conn.autocommit = True
+        cr = conn.cursor()
+        cr.execute(META + sql)
+        return cr
+
+    def explain(self, s, d, log):
+        path = os.path.join(self.tmp, uuid.uuid4().hex + ".log")
+        with open(path, "w") as f:
+            f.write(LOG_HEAD + log)
+        return pv.Explain(s, d, path, None, {})
+
+    def counts(self, src, dst, log=""):
+        s, d = self.db(src), self.db(dst)
+        run = pv.Run()
+        pv.check_counts(run, s, d, self.explain(s, d, log), {})
+        return run.results
+
+    @staticmethod
+    def line(results, prefix, status=None):
+        hits = [r for r in results if r["check"].startswith(prefix) and r["status"] != "INFO"]
+        assert len(hits) == 1, results
+        return hits[0]
+
+    @staticmethod
+    def info(results):
+        return [r for r in results if r["status"] == "INFO"]
+
+    # ---- gone ids
+    OWNED = "INSERT INTO ir_model_data (model, res_id, module, name, noupdate) VALUES ('x.thing', 1, 'mod', 'one', false);"
+
+    def test_module_id_deleted_by_u_is_info(self):
+        res = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED,
+                          f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED, unlink("x.thing", [1]))
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+        self.assertIn("mod data deleted by -u", self.info(res)[0]["detail"])
+
+    def test_module_id_gone_without_a_log_line_fails(self):
+        res = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED,
+                          f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED, unlink("x.thing", [2]))
+        r = self.line(res, "rows per model")
+        self.assertEqual(r["status"], "FAIL", res)
+        self.assertEqual(r["data"]["unexplained"], ["x.thing:1"])
+        self.assertIn("owner: mod", r["detail"])
+
+    def test_openupgrade_sql_delete_by_id_explains_a_module_row(self):
+        sql = ("2026-11-14 20:00:10,000 1 DEBUG mig OpenUpgrade: 1 rows affected after 0:00:00.0002 running "
+               "DELETE FROM \"x_thing\" WHERE id IN (1)\n")
+        res = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED,
+                          f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED, sql)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+        zero = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED,
+                           f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED, sql.replace(": 1 rows", ": 0 rows"))
+        self.assertEqual(self.line(zero, "rows per model")["status"], "FAIL", zero)
+
+    def test_ownerless_id_fails_even_when_logged(self):
+        res = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});",
+                          f"INSERT INTO x_thing VALUES (2, {OLD});", unlink("x.thing", [1]))
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.thing:1"]), res)
+        self.assertIn("no owner", r["detail"])
+
+    def test_xmlid_of_uninstalled_module_is_no_owner(self):
+        res = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});"
+                          "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 1, 'gone', 'one');",
+                          f"INSERT INTO x_thing VALUES (2, {OLD});", unlink("x.thing", [1]))
+        self.assertEqual(self.line(res, "rows per model")["status"], "FAIL", res)
+
+    def test_cascade_child_of_a_removed_module_row_is_info_of_a_live_row_fails(self):
+        src = (f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD}); INSERT INTO x_child VALUES (5, 1, {OLD}), (6, 2, {OLD});"
+               + self.OWNED)
+        ok = self.counts(src, f"INSERT INTO x_thing VALUES (2, {OLD}); INSERT INTO x_child VALUES (6, 2, {OLD});" + self.OWNED,
+                         unlink("x.thing", [1]))
+        self.assertEqual(self.line(ok, "rows per model")["status"], "PASS", ok)
+        bad = self.counts(src, f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED, "")
+        r = self.line(bad, "rows per model")
+        self.assertEqual((r["status"], sorted(r["data"]["unexplained"])), ("FAIL", ["x.child:5", "x.child:6"]), bad)
+
+    def test_ownerless_rows_of_a_predicate_delete_fail_and_name_the_stage(self):
+        log = ("2026-11-14 20:00:09,000 1 INFO mig odoo.modules.migration: module mod: Running upgrade [20.0.1.1>] pre-migration\n"
+               "2026-11-14 20:00:10,000 1 DEBUG mig OpenUpgrade: 1 rows affected after 0:00:00.0002 running "
+               "DELETE FROM x_thing WHERE create_date < now()\n")
+        res = self.counts(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});", f"INSERT INTO x_thing VALUES (2, {OLD});", log)
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.thing:1"]), res)
+        self.assertIn("deleted by -u in mod pre-migration predicate DELETE (upgrade.log:3, 1 rows)", r["detail"])
+
+    # ---- payment.method split copies (payment 20.0.2.0 pre-migration)
+    PAY = ("INSERT INTO ir_model (model, transient) VALUES ('payment.method', false);"
+           "CREATE TABLE payment_method (id int PRIMARY KEY, provider_id int, code text, name jsonb, sequence int,"
+           " create_date timestamp, write_date timestamp);"
+           "CREATE TABLE payment_method_payment_provider_rel (payment_method_id int, payment_provider_id int);")
+    SPLIT = ("2026-11-14 20:00:10,000 1 DEBUG mig OpenUpgrade: 1 rows affected after 0:00:00.0005 running \n"
+             "        INSERT INTO payment_method (id, provider_id, \"sequence\", \"code\")\n")
+
+    def pay(self, dst_rows, src_extra="", log=None, files=False):
+        src = (self.PAY + f"INSERT INTO payment_method VALUES (1, NULL, 'wire', '{{\"en_US\": \"Wire\"}}', 1, {OLD}, {OLD});"
+               "INSERT INTO payment_method_payment_provider_rel VALUES (1, 7), (1, 8);" + src_extra)
+        dst = self.PAY + f"INSERT INTO payment_method VALUES (1, 7, 'wire', '{{\"en_US\": \"Wire\"}}', 1, {OLD}, {OLD});" + dst_rows
+        log = self.SPLIT if log is None else log
+        if files:
+            return self.files(src, dst, log)
+        return self.counts(src, dst, log)
+
+    COPY = f"INSERT INTO payment_method VALUES (5, 8, 'wire', '{{\"en_US\": \"Wire\"}}', 1, {OLD}, {OLD});"
+
+    def test_split_copy_of_a_kept_method_is_info(self):
+        ok = self.pay(self.COPY)
+        self.assertEqual(self.line(ok, "rows per model")["status"], "PASS", ok)
+        self.assertIn("split copy of kept payment.method 1 for payment.provider 8", self.info(ok)[0]["detail"])
+
+    def test_new_method_that_is_not_a_logged_split_copy_fails(self):
+        for rows, log in ((self.COPY.replace(", 8, ", ", 9, "), None),       # provider not linked to K on the source
+                          (self.COPY.replace("'wire'", "'card'"), None),      # not equal to the kept method
+                          (self.COPY, ""),                                     # no split INSERT in the log
+                          (self.COPY + self.COPY.replace("(5,", "(6,"), None)):  # more copies than the log's 1 row
+            res = self.pay(rows, log=log)
+            r = self.line(res, "rows per model")
+            self.assertEqual(r["status"], "FAIL", (rows, log, res))
+            self.assertEqual(len(r["data"]["unexplained"]), 1, res)
+
+    def test_image_copied_with_a_split_method_is_info_another_fails(self):
+        att = (f"INSERT INTO ir_attachment VALUES (10, NULL, 'c1', 'payment.method', 'image', 1, 'image', 'a', NULL, {OLD}, {OLD});")
+        copy = f"INSERT INTO ir_attachment VALUES (11, NULL, 'c1', 'payment.method', 'image', 5, 'image', 'a', NULL, {OLD}, {OLD});"
+        ok = self.pay(self.COPY + att + copy, att, files=True)
+        self.assertEqual(self.line(ok, "attachment rows")["status"], "PASS", ok)
+        other = self.pay(self.COPY + att + copy.replace("'c1'", "'c2'"), att, files=True)
+        self.assertEqual(self.line(other, "attachment rows")["data"]["unexplained"], ["ir.attachment:11"], other)
+
+    # ---- new ids
+    def test_new_module_row_after_start_is_info_before_start_or_ownerless_fails(self):
+        src = f"INSERT INTO x_thing VALUES (1, {OLD});"
+        own = "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 9, 'mod', 'nine');"
+        ok = self.counts(src, f"INSERT INTO x_thing VALUES (1, {OLD}), (9, {NEW});" + own)
+        self.assertEqual(self.line(ok, "rows per model")["status"], "PASS", ok)
+        self.assertIn("created by -u", self.info(ok)[0]["detail"])
+        early = self.counts(src, f"INSERT INTO x_thing VALUES (1, {OLD}), (9, {OLD});" + own)
+        self.assertEqual(self.line(early, "rows per model")["data"]["unexplained"], ["x.thing:9"], early)
+        orphan = self.counts(src, f"INSERT INTO x_thing VALUES (1, {OLD}), (9, {NEW});")
+        self.assertEqual(self.line(orphan, "rows per model")["data"]["unexplained"], ["x.thing:9"], orphan)
+
+    def test_no_log_explains_nothing(self):
+        s = self.db(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED)
+        d = self.db(f"INSERT INTO x_thing VALUES (2, {OLD});")
+        run = pv.Run()
+        pv.check_counts(run, s, d, pv.Explain(s, d, None, None, {}), {})
+        self.assertEqual(self.line(run.results, "rows per model")["status"], "FAIL")
+
+    # ---- mail.message
+    MSG = ("CREATE TABLE mail_message (id int PRIMARY KEY, model text, res_id int, author_id int, create_date timestamp);"
+           "INSERT INTO ir_model (model, transient) VALUES ('res.partner', false);")
+
+    def audit(self, src, dst, log=""):
+        s, d = self.db(self.MSG + src), self.db(self.MSG + dst)
+        run = pv.Run()
+        pv.check_audit(run, s, d, self.explain(s, d, log), {})
+        return self.line(run.results, "mail.message per model")
+
+    def test_message_written_by_u_on_module_record_by_odoobot_is_info(self):
+        own = ("INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 1, 'mod', 'one'),"
+               " ('res.partner', 2, 'base', 'partner_root');")
+        base = f"INSERT INTO mail_message VALUES (1, 'x.thing', 1, 2, {OLD});" + own
+        self.assertEqual(self.audit(base, base + f"INSERT INTO mail_message VALUES (7, 'x.thing', 1, 2, {NEW});")["status"],
+                         "PASS")
+        self.assertEqual(self.audit(base, base + f"INSERT INTO mail_message VALUES (7, 'x.thing', 5, 2, {NEW});")
+                         ["status"], "PASS")  # OdooBot wrote it during -u, on a user record
+        self.assertEqual(self.audit(base, base + f"INSERT INTO mail_message VALUES (7, 'x.thing', 5, 3, {NEW});")
+                         ["data"]["unexplained"], ["mail.message:7"])  # neither record nor author is module data
+        self.assertEqual(self.audit(base, base + f"INSERT INTO mail_message VALUES (7, 'x.thing', 1, 2, {OLD});")
+                         ["data"]["unexplained"], ["mail.message:7"])  # not written during -u
+        self.assertEqual(self.audit(base, own)["data"]["unexplained"], ["mail.message:1"])  # a message lost
+
+    # ---- files
+    ATT = ("CREATE TABLE ir_attachment (id int PRIMARY KEY, store_fname text, checksum text, res_model text, name text,"
+           " res_id int, res_field text, db_datas bytea, url text, create_date timestamp, write_date timestamp);")
+
+    def files(self, src, dst, log=""):
+        s, d = self.db(self.ATT + src), self.db(self.ATT + dst)
+        run = pv.Run()
+        pv.check_files(run, s, d, self.tmp, self.tmp, self.explain(s, d, log))
+        return run.results
+
+    def test_attachment_of_a_removed_parent_is_info_of_a_live_parent_fails(self):
+        src = (f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED +
+               f"INSERT INTO ir_attachment VALUES (10, NULL, NULL, 'x.thing', 'img', 1, 'image', 'a', NULL, {OLD}, {OLD}),"
+               f" (11, NULL, NULL, 'x.thing', 'doc', 2, NULL, 'b', NULL, {OLD}, {OLD});")
+        ok = self.files(src, f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED +
+                        f"INSERT INTO ir_attachment VALUES (11, NULL, NULL, 'x.thing', 'doc', 2, NULL, 'b', NULL, {OLD}, {OLD});",
+                        unlink("x.thing", [1]))
+        self.assertEqual(self.line(ok, "attachment rows")["status"], "PASS", ok)
+        bad = self.files(src, f"INSERT INTO x_thing VALUES (2, {OLD});" + self.OWNED, unlink("x.thing", [1]))
+        self.assertEqual(self.line(bad, "attachment rows")["data"]["unexplained"], ["ir.attachment:11"], bad)
+
+    def test_reloaded_binary_of_module_data_is_info_only_without_noupdate(self):
+        def run(noupdate, when):
+            own = f"INSERT INTO ir_model_data (model, res_id, module, name, noupdate) VALUES ('x.thing', 1, 'mod', 'one', {noupdate});"
+            src = (f"INSERT INTO x_thing VALUES (1, {OLD});" + own +
+                   f"INSERT INTO ir_attachment VALUES (10, NULL, NULL, 'x.thing', 'flag', 1, 'flag', 'a', NULL, {OLD}, {OLD});")
+            dst = (f"INSERT INTO x_thing VALUES (1, {OLD});" + own +
+                   f"INSERT INTO ir_attachment VALUES (10, NULL, NULL, 'x.thing', 'flag', 1, 'flag', 'new', NULL, {OLD}, {when});")
+            return self.line(self.files(src, dst), "attachment rows")["status"]
+        self.assertEqual(run("false", NEW), "PASS")
+        self.assertEqual(run("true", NEW), "FAIL")
+        self.assertEqual(run("false", OLD), "FAIL")
+
+    # ---- uom
+    UOM = ("CREATE TABLE uom_uom (id int, name jsonb, relative_factor numeric, relative_uom_id int, active bool);"
+           "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('uom.uom', 17, 'uom', 'product_uom_ton');")
+    EXPECTED = {("uom.uom", "uom", "product_uom_ton"): ["uom.uom", "uom.product_uom_ton", "name", "en_US", "Ton", "t", "OU"]}
+
+    def uom(self, dst_name, rid=17):
+        s = self.db(self.UOM + f"""INSERT INTO uom_uom VALUES ({rid}, '{{"en_US": "Ton", "fr_FR": "Tonne"}}', 1000, 3, true);""")
+        d = self.db(self.UOM + f"""INSERT INTO uom_uom VALUES ({rid}, '{dst_name}', 1000, 3, true);""")
+        run = pv.Run()
+        pv.check_uom(run, s, d, self.EXPECTED)
+        return run.results
+
+    def test_listed_uom_rename_is_info_anything_else_fails(self):
+        ok = self.uom('{"en_US": "t", "fr_FR": "Tonne"}')
+        self.assertEqual(self.line(ok, "units of measure")["status"], "PASS", ok)
+        self.assertEqual(len(self.info(ok)), 1, ok)
+        for name, rid in (('{"en_US": "T", "fr_FR": "Tonne"}', 17), ('{"en_US": "t", "fr_FR": "t"}', 17),
+                          ('{"en_US": "t", "fr_FR": "Tonne"}', 18)):
+            self.assertEqual(self.line(self.uom(name, rid), "units of measure")["status"], "FAIL", (name, rid))
+
+
+class TestCompanyDependentRemoved(unittest.TestCase):
+    """DB-free: the probe snapshots carry the reads"""
+
+    @staticmethod
+    def probe(fields, values, missing=()):
+        return {"companies": [1], "company_fields": [f.rsplit(".", 1) for f in fields],
+                "company": {"1": values}, "missing_fields": [list(m) for m in missing]}
+
+    def run_check(self, dst_values, missing, removed):
+        fields = ["product.template.sale_delay", "product.product.qty_available", "res.partner.credit_limit",
+                  "product.template.service_to_purchase"]
+        src = {"product.template.sale_delay": {"1": 0}, "product.product.qty_available": {"1": "0.0"},
+               "res.partner.credit_limit": {"3": "5.0"}, "product.template.service_to_purchase": {"1": False}}
+        run = pv.Run()
+        pv.check_company_dependent(run, self.probe(fields, src), self.probe(fields, dst_values, missing), removed)
+        return {r["check"]: r for r in run.results}
+
+    BASE = {"product.template.sale_delay": {"1": 0}, "product.product.qty_available": {"1": "0.0"},
+            "res.partner.credit_limit": {"3": "5.0"}}
+    DEL = {("product.template", "service_to_purchase"): "sale_purchase/20.0.1.0/upgrade_analysis.txt:3"}
+    MISSING = [("product.template", "service_to_purchase")]
+
+    def other(self, res):
+        return next(r for k, r in res.items() if k.startswith("other company_dependent"))
+
+    def test_removed_field_is_skip_with_the_del_line(self):
+        res = self.run_check(self.BASE, self.MISSING, self.DEL)
+        skip = res["product.template.service_to_purchase removed by the upgrade"]
+        self.assertEqual(skip["status"], "SKIP")
+        self.assertIn("sale_purchase/20.0.1.0/upgrade_analysis.txt:3", skip["detail"])
+        self.assertEqual(self.other(res)["status"], "PASS", res)
+
+    def test_missing_field_without_a_del_line_fails(self):
+        self.assertEqual(self.other(self.run_check(self.BASE, self.MISSING, {}))["status"], "FAIL")
+
+    def test_changed_kept_field_fails_and_is_listed(self):
+        r = self.other(self.run_check({**self.BASE, "res.partner.credit_limit": {"3": "102.0"}}, self.MISSING, self.DEL))
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["res.partner.credit_limit company 1"]))
+
+
+class TestRemovedFields(unittest.TestCase):
+    def test_del_lines_minus_fields_added_back(self):
+        root = tempfile.mkdtemp()
+        for mod, text in (("sale_purchase", "---Fields in module 'sale_purchase'---\n"
+                                            "sale_purchase / product.template / service_to_purchase (boolean) : DEL\n"
+                                            "sale_purchase / product.template / moved_field (boolean) : DEL\n"
+                                            "sale_purchase / res.partner / peppol_eas (selection) : selection_keys is now x\n"),
+                          ("purchase", "purchase / product.template / moved_field (boolean) : NEW\n")):
+            os.makedirs(os.path.join(root, mod, "20.0.1.0"))
+            with open(os.path.join(root, mod, "20.0.1.0", "upgrade_analysis.txt"), "w") as f:
+                f.write(text)
+        want = {("product.template", "service_to_purchase"): "sale_purchase/20.0.1.0/upgrade_analysis.txt:2"}
+        self.assertEqual(pv.removed_fields(root), want)
+        # an OpenUpgrade scripts path and an analysis dir's upgrade_analysis/ are read alike; a NEW in one root
+        # adds back a DEL of another, and a root that is None is ignored
+        self.assertEqual(pv.removed_fields(None, root), want)
+
+
+if __name__ == "__main__":
+    unittest.main()

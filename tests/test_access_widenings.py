@@ -1,0 +1,158 @@
+"""check_effective_access against the widenings / narrowings TSVs.
+
+A widened cell is excused only by a widenings row whose decided-by is the configured signer's sign-off
+("decided-by: SIGNER YYYY-MM-DD", --signer / the gate file's signer=). An unsigned (proposed) row does not
+excuse the cell, but moves it from the FAIL detail to an INFO line. Without a signer nothing is signed.
+Plain unittest, no database."""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+
+import parity_verify as pv  # noqa: E402
+
+TITLE = "no widening: effective access per role"
+SIGNER = "jane.doe"
+PROPOSED = "Accept. decided-by: proposed by a reviewer 2026-11-14; sign-off owed"
+SIGNED = "Accept. decided-by: jane.doe 2026-11-15"
+HDR = "# model\top\trole\tmax\treason\n"
+
+
+def probe(grants):
+    """grants: {(role, model, op): (acl, [record ids])}; every other cell is denied with no records"""
+    roles = sorted({r for r, _m, _o in grants} | {3, 8})
+    models = sorted({m for _r, m, _o in grants} | {"account.account"})
+    access = {str(r): {m: {op: [False, []] for op in pv.OPS} for m in models} for r in roles}
+    for (r, m, op), (acl, ids) in grants.items():
+        access[str(r)][m][op] = [acl, [[i, i] for i in ids]]
+    return {"roles": roles, "models": models, "model_ids": {m: [[1, 10]] for m in models},
+            "access": access, "active_users": roles}
+
+
+# the source: role 8 posts on 1 message; the target lets it post on 3 (a +2 widening)
+SRC = {(8, "mail.message", "create"): (True, [1])}
+MIG = {(8, "mail.message", "create"): (True, [1, 2, 3])}
+# tamper 4: a grant on account.account for the public role 3, which the target denies
+TAMPER = {**MIG, (3, "account.account", "read"): (True, list(range(1, 11)))}
+
+
+class Base(unittest.TestCase):
+    def tsv(self, rows):
+        f = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False)
+        f.write(HDR + "".join("\t".join(map(str, r)) + "\n" for r in rows))
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def verdict(self, widen_rows, signer=SIGNER, mig=MIG, narrow_rows=(), src=SRC):
+        run = pv.Run()
+        rules = pv.AccessRules(pv.read_narrowings(self.tsv(narrow_rows)), pv.read_widenings(self.tsv(widen_rows), signer),
+                               signer)
+        pv.check_effective_access(run, probe(src), probe(mig), rules, ({}, []))
+        (res,) = [r for r in run.results if r["check"].startswith(TITLE)]
+        return res, run.results
+
+
+class TestWidenings(Base):
+    def test_widened_cell_with_no_row_fails_and_is_listed(self):
+        res, _ = self.verdict([])
+        self.assertEqual(res["status"], "FAIL", res)
+        self.assertEqual(len(res["data"]["unrowed"]), 1, res)
+        self.assertIn("8/mail.message/create", res["detail"])
+
+    def test_signed_row_explains_the_cell(self):
+        res, results = self.verdict([("mail.message", "create", 8, 2, SIGNED)])
+        self.assertEqual(res["status"], "PASS", res)
+        self.assertEqual(res["data"]["signed"], 1, res)
+        self.assertFalse([r for r in results if r["status"] == "INFO"], results)
+
+    def test_proposed_row_does_not_explain_but_goes_to_info(self):
+        res, results = self.verdict([("mail.message", "create", 8, 3, PROPOSED)])
+        self.assertEqual(res["status"], "FAIL", res)
+        self.assertEqual(res["data"]["unrowed"], [], res)
+        self.assertEqual(len(res["data"]["unsigned"]), 1, res)
+        self.assertNotIn("8/mail.message/create:", res["detail"].split(" (")[0])  # only gaps before the counts
+        (info,) = [r for r in results if r["status"] == "INFO"]
+        self.assertFalse(info["check"].startswith("no widening"), info)  # tamper 4 reads the first such line
+        self.assertIn("mail.message/create/8", info["detail"])
+        self.assertIn("sign-off owed", info["detail"])
+
+    def test_without_a_signer_nothing_is_signed(self):
+        res, _ = self.verdict([("mail.message", "create", 8, 3, SIGNED)], signer=None)
+        self.assertEqual(res["status"], "FAIL", res)
+        self.assertEqual(len(res["data"]["unsigned"]), 1, res)
+
+    def test_another_signer_does_not_sign(self):
+        res, _ = self.verdict([("mail.message", "create", 8, 3, SIGNED)], signer="john")
+        self.assertEqual(res["status"], "FAIL", res)
+
+    def test_exact_role_row_wins_over_star(self):
+        rows = [("mail.message", "create", "*", 3, SIGNED)]
+        self.assertEqual(self.verdict(rows)[0]["status"], "PASS")
+        # a proposed row for role 8 shadows the signed * row
+        rows.append(("mail.message", "create", 8, 3, PROPOSED))
+        self.assertEqual(self.verdict(rows)[0]["status"], "FAIL")
+
+    def test_signed_row_over_its_bound_fails(self):
+        res, _ = self.verdict([("mail.message", "create", 8, 1, SIGNED)])
+        self.assertEqual(res["status"], "FAIL", res)
+        self.assertTrue(res["data"]["over"], res)
+
+    def test_tamper_4_flips_once_every_real_cell_is_signed(self):
+        rows = [("mail.message", "create", 8, 3, SIGNED)]
+        self.assertEqual(self.verdict(rows)[0]["status"], "PASS")
+        res, _ = self.verdict(rows, mig=TAMPER)
+        self.assertEqual(res["status"], "FAIL", res)
+        # bin/odoo-upgrade-rehearse widened_cell: the chosen cell is listed as widened, with no errors
+        self.assertTrue(any(w.startswith("3/account.account/read:") for w in res["data"]["widened"]), res)
+        self.assertTrue(any(w.startswith("3/account.account/read:") for w in res["data"]["unrowed"]), res)
+        self.assertFalse(res["data"]["errors"], res)
+
+
+class TestParser(Base):
+    def test_sign_off_must_be_the_signer_with_a_date_at_the_end(self):
+        def signed(reason):
+            rows, bad = pv.read_widenings(self.tsv([("res.users", "write", 6, 1, reason)]), SIGNER)
+            self.assertFalse(bad)
+            return rows[("res.users", "write", "6")][1]
+        self.assertTrue(signed(SIGNED))
+        self.assertFalse(signed(PROPOSED))
+        self.assertFalse(signed("decided-by: jane.doe"))
+        self.assertFalse(signed("decided-by: jane.doe 2026-11-15; reopened"))
+        self.assertFalse(signed("decided-by: jane-doe 2026-11-15"))  # the signer is matched literally
+
+    def test_a_signer_with_regex_or_space_characters_is_refused(self):
+        for bad in ("jane doe", ".*", "a|b"):
+            with self.assertRaises(ValueError):
+                pv.signed_re(bad)
+
+    def test_malformed_and_duplicate_rows_fail(self):
+        rows = [("mail.message", "create", 8, 3, SIGNED), ("mail.message", "create", 8, 3, SIGNED),
+                ("res.users", "delete", 6, 1, SIGNED), ("res.users", "write", "admin", 1, SIGNED),
+                ("res.users", "write", 6, 1)]
+        res, _ = self.verdict(rows)
+        self.assertEqual(res["status"], "FAIL", res)
+        self.assertIn("widenings TSV malformed", res["detail"])
+
+    def test_example_files_parse(self):
+        demo = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "demo")
+        nar, bad_n = pv.read_narrowings(os.path.join(demo, "narrowings.tsv"))
+        wid, bad_w = pv.read_widenings(os.path.join(demo, "widenings.tsv"), SIGNER)
+        self.assertEqual((bad_n, bad_w), ([], []))
+
+
+class TestNarrowings(Base):
+    def test_narrowing_row_excuses_its_role_only(self):
+        src = {(7, "report.project.task.user", "read"): (True, [1, 2])}
+        mig = {(7, "report.project.task.user", "read"): (False, [])}
+        for role, status in ((7, "PASS"), (9, "FAIL")):
+            row = [("report.project.task.user", "read", role, 2, "the report is admin-only on the target")]
+            _, results = self.verdict([], src=src, mig=mig, narrow_rows=row)
+            (res,) = [r for r in results if r["check"].startswith("narrowings documented")]
+            self.assertEqual(res["status"], status, (role, res))
+
+
+if __name__ == "__main__":
+    unittest.main()

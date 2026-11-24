@@ -1,0 +1,16 @@
+# Models of the source probe matrix that are gone on the target (parity_verify.py, area "access").
+# A source model missing on the target FAILs the access check unless it is listed here.
+# Columns (tab-separated): source model	successor model, or - when removed outright	reason
+# With a successor, model-level access on the successor may not exceed the source model's.
+# Several source models may share one successor: it is then bounded by the intersection of
+# their source access (records are not compared, ids differ). A 1:1 successor keeps ids, so
+# its records are compared as well.
+# With -, the model's cells are not compared and its rows are counted in the report.
+ir.model.access	ir.access	20.0 replaces ACL rows with ir.access (permissions and restrictions in one model)
+ir.rule	ir.access	20.0 replaces record rules with ir.access domains
+res.bank	res.partner.bank	OpenUpgrade #6068 merges banks into partner bank accounts
+hr.contract.type	hr.employee.type	20.0 renames contract types to employee types
+website.base.unit	product.base.unit	OpenUpgrade apriori renamed_models (20.0): website_sale's base unit moves to product
+account.group	-	obsolete model in OpenUpgrade account 20.0.1.5 upgrade_analysis (account groups removed)
+product.template.attribute.exclusion	-	obsolete model in OpenUpgrade product 20.0.1.2 upgrade_analysis
+stock.scrap	-	obsolete model in OpenUpgrade stock 20.0.1.1 upgrade_analysis (20.0 records scraps as stock moves)

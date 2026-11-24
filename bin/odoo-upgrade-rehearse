@@ -1,0 +1,704 @@
+#!/usr/bin/env bash
+# odoo-upgrade-rehearse: rehearse an Odoo upgrade on a neutralized, isolated COPY and prove parity.
+#
+# dump + filestore -> internal-only docker network (egress checked) -> neutralize -> clone src->mig
+# -> `-u all` on the target image -> neutralize again -> ORM + HTTP probes -> parity verifier -> timed report
+#
+#   odoo-upgrade-rehearse --label L --dump FILE.dump --filestore FILE.tar.gz [--from 19.0] [--to 20.0]
+#       [--addons DIR[:DIR...]] [--src-addons DIR[:DIR...]] [--openupgrade DIR] [--oulib DIR]
+#       [--to-image IMG] [--from-image IMG] [--pg-image IMG] [--gate-file FILE] [--analysis DIR]
+#       [--cannot-pass-proof] [--out DIR] [--prefix NAME] [--memory SIZE]
+#
+# Never point this at a production database: it only ever restores a dump FILE into a fresh container.
+#
+# --dump is a pg_dump -Fc file; --filestore a tar.gz of the filestore whose top directory is the
+# database's filestore directory. --from/--to are Odoo series (default 19.0 -> 20.0); --from = --to is
+# the no-op run (an -u on the same version), a useful control. --addons is the target side's extra
+# addons path, --src-addons the source side's (default: --addons); when the series differ and you pass
+# --addons, pass --src-addons too, so the source baseline is not computed by the ported code.
+# --openupgrade DIR adds an OpenUpgrade checkout (addons path, --upgrade-path, --load
+# openupgrade_framework) to the -u only, never to the probes; --oulib DIR mounts an openupgradelib
+# checkout on PYTHONPATH when the image lacks it. With --openupgrade, the target-side preflight accepts an
+# installed module absent from the path only if the checkout's apriori.py merges or renames it into a
+# module on the path (and, with --analysis DIR/migration-manifest.json, the manifest agrees).
+# --to-image defaults to odoo:TO, --from-image to odoo:FROM (to --to-image when FROM = TO); --pg-image to
+# postgres:16 (a pg_dump 17 file needs postgres:17). A dated tag odoo:S-YYYYMMDD is checked with dpkg-query
+# (the odoo package must be S.YYYYMMDD) before the run uses it. A source image that is not a dated tag or a
+# digest, or that differs from the gate file's pin=, makes the run a CONTROL, NOT A GATE: the verdict is
+# still printed, but it does not prove the build your production runs.
+# --analysis DIR (optional) may hold merged-module-xmlids-dropped.csv (model,from,name: xmlids an
+# apriori merge drops), migration-manifest.json and upgrade_analysis/<module>/<version>/upgrade_analysis.txt.
+# --prefix names containers and the network PREFIX-LABEL-* (default rehearse); --memory caps each container
+# (default 6g). --out defaults to $REHEARSE_HOME/LABEL/out (REHEARSE_HOME default ~/.local/share/odoo-upgrade-rehearse),
+# and the work dir (databases' filestores, the probe key) is $REHEARSE_HOME/LABEL/work, removed at exit.
+#
+# --gate-file FILE holds everything specific to YOUR copy, outside this tool. FILE is parsed, never sourced:
+# `key=value` lines (LF, no CR), `#` comments. A path is absolute or relative to FILE's directory, characters
+# A-Za-z0-9._/- only, and must name an existing file. An unknown, duplicate or malformed key aborts (exit 2)
+# before docker is touched. The run copies every named file into its work dir and reads only those copies
+# (their sha256 are in the log and report), so a hook must be self-contained (no sourcing of files beside
+# it) and must return from hook(), never exit. Keys (all optional):
+#   pin=IMAGE                  the source build your production runs (e.g. odoo:19.0-20260723); a run whose
+#                              source image is another build is a control
+#   neutralize_sql=FILE        run after sql/neutralize-copy.sql at EVERY neutralization (src, mig, scratches)
+#   neutralize_check_sql=FILE  run after sql/neutralize-check.sql each time; must RAISE EXCEPTION on a leftover.
+#                              It must also RAISE (SQLSTATE P0001) on the raw restored copy, checked first; any
+#                              other outcome there (passes, or errors otherwise) makes the run a control.
+#                              neutralize_sql and neutralize_check_sql come together or not at all.
+#   hook=FILE                  defines hook(), sourced in a subshell after verify; once named it is mandatory
+#   narrowings=FILE widenings=FILE  access TSVs (model, op|*, role uid|*, max records, reason); without
+#                              them no access change is excused
+#   signer=NAME                the only name whose "decided-by: NAME YYYY-MM-DD" signs a widening row
+#   pre_src_sql=FILE[,FILE]    SQL your production gets on the old version before its final dump, in order;
+#                              run on the neutralized src, then src is neutralized again
+#   install=MOD[,MOD]          modules the -u must add (-u all never installs a module new on the path)
+#
+# Probes (tools/probe_odoo.py, tools/http_probe.py): a probe API key is created on the neutralized src before
+# mig is cloned from it. Each side is then probed on a throwaway TEMPLATE clone, neutralized and checked before
+# it boots, so probe side effects never reach src or mig: an ORM snapshot (effective access, company-dependent
+# reads, page list) and an HTTP server (the key via XML-RPC and /json/2, page status). The key sits in a
+# mode-700 work dir mounted into the probes only; it is never printed or passed in env.
+# --cannot-pass-proof tampers with one attachment file, one stock.move quantity, one subscription's next
+# invoice date and, in a scratch copy of mig, one posted account.move.line; the verifier must FAIL on every
+# tamper whose target exists, and at least one must exist. Then, each in its own scratch copy of mig: a
+# widened access row, the probe key revoked, a changed sale_delay, an unpublished page, a restricted page
+# made public (when the copy has one); each must FAIL its own check line, which must PASS untampered. The
+# access tamper must also show the chosen role/model/op among the widened cells with no probe errors.
+# Tampers 10-12 guard what the id explanations cover (an owner-less partner deleted, a live attachment
+# deleted, a kept company-dependent value changed), tampers 13-14 what OpenUpgrade's removed_data.md files
+# explain (the same row with its stage's deletes not logged, an owner-less row deleted outside any
+# documented predicate): each must be listed as unexplained.
+# Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
+# longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
+# anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
+#
+# Exit: 0 parity PASS (and every requested proof held), 1 otherwise, 2 bad arguments or gate file.
+set -uo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+label="" dump="" fstar="" from=19.0 to=20.0 addons="" ou="" oulib="" image="" srcimage="" srcaddons="" pgimage=postgres:16
+proof=0 out="" gatefile="" analysis="" prefix=rehearse memory=6g
+while [ $# -gt 0 ]; do
+  case $1 in
+    --label) label=$2; shift 2 ;; --dump) dump=$2; shift 2 ;; --filestore) fstar=$2; shift 2 ;;
+    --from) from=$2; shift 2 ;; --to) to=$2; shift 2 ;; --addons) addons=$2; shift 2 ;;
+    --openupgrade) ou=$2; shift 2 ;; --oulib) oulib=$2; shift 2 ;; --to-image) image=$2; shift 2 ;; --out) out=$2; shift 2 ;;
+    --pg-image) pgimage=$2; shift 2 ;; --from-image) srcimage=$2; shift 2 ;; --src-addons) srcaddons=$2; shift 2 ;;
+    --cannot-pass-proof) proof=1; shift ;; --gate-file) gatefile=$2; shift 2 ;; --analysis) analysis=$2; shift 2 ;;
+    --prefix) prefix=$2; shift 2 ;; --memory) memory=$2; shift 2 ;;
+    -h|--help) sed -n 2,74p "$0"; exit 0 ;;
+    *) echo "unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$label" ] && [ -f "$dump" ] && [ -f "$fstar" ] || { sed -n 2,11p "$0"; exit 2; }
+[[ $label =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "--label must match [A-Za-z0-9][A-Za-z0-9._-]* (it names containers and paths)"; exit 2; }
+[[ $prefix =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "--prefix must match [a-z0-9][a-z0-9_-]*"; exit 2; }
+[[ $from =~ ^[0-9]+\.[0-9]+$ && $to =~ ^[0-9]+\.[0-9]+$ ]] || { echo "--from and --to are Odoo series like 19.0"; exit 2; }
+[ -z "$analysis" ] || [ -d "$analysis" ] || { echo "--analysis $analysis is not a directory"; exit 2; }
+GATE_KEYS="pin neutralize_sql neutralize_check_sql hook narrowings widenings signer pre_src_sql install"
+GATE_FILES="neutralize_sql neutralize_check_sql hook narrowings widenings pre_src_sql"
+gate_file_ok() {  # gate_file_ok FILE DIR : parse the gate file into g_<key> (see the header); never sourced
+  local n=0 line k v f vn fs new
+  for k in $GATE_KEYS; do unset "g_$k"; done  # a caller's environment never fills a key
+  [ -f "$1" ] || { echo "gate file $1 not found"; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ $line =~ ^([a-z_]+)=(.*)$ ]] || { echo "gate file line $n: not key=value"; return 1; }
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    [[ " $GATE_KEYS " == *" $k "* ]] || { echo "gate file line $n: unknown key $k"; return 1; }
+    vn=g_$k; [ -z "${!vn+x}" ] || { echo "gate file line $n: duplicate key $k"; return 1; }
+    [ -n "$v" ] || { echo "gate file line $n: $k is empty"; return 1; }
+    printf -v "$vn" '%s' "$v"
+  done < "$1"
+  [[ -z ${g_pin:-} || $g_pin =~ ^[A-Za-z0-9._/:@-]+$ ]] || { echo "gate file: pin must be an image reference"; return 1; }
+  [[ -z ${g_install:-} || $g_install =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]] || { echo "gate file: install must be MOD[,MOD]"; return 1; }
+  [[ -z ${g_signer:-} || $g_signer =~ ^[A-Za-z0-9._-]+$ ]] || { echo "gate file: signer must match [A-Za-z0-9._-]+"; return 1; }
+  local has_n=0 has_c=0; [ -z "${g_neutralize_sql:-}" ] || has_n=1; [ -z "${g_neutralize_check_sql:-}" ] || has_c=1
+  if [ "$has_n" != "$has_c" ]; then
+    echo "gate file: neutralize_sql and neutralize_check_sql come together (a neutralization nobody checks proves nothing)"; return 1; fi
+  for k in $GATE_FILES; do
+    vn=g_$k; [ -n "${!vn:-}" ] || continue
+    if [ "$k" = pre_src_sql ]; then IFS=, read -ra fs <<< "${!vn}"; else fs=("${!vn}"); fi
+    new=""
+    for f in "${fs[@]}"; do
+      # only [A-Za-z0-9._/-]: no whitespace, comma, colon (docker -v) or glob character
+      [[ $f =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "gate file: $k path [$f] may use the characters A-Za-z0-9._/- only"; return 1; }
+      [[ $f == /* ]] || f=$2/$f
+      [ -f "$f" ] || { echo "gate file: $k $f not found"; return 1; }
+      case $k in neutralize_sql|neutralize_check_sql|hook) [ -s "$f" ] || { echo "gate file: $k $f is empty"; return 1; } ;; esac
+      new+=${new:+,}$f
+    done
+    printf -v "$vn" '%s' "$new"
+  done
+  for k in $GATE_KEYS; do vn=g_$k; [ -n "${!vn+x}" ] || printf -v "$vn" '%s' ""; done  # absent keys: empty, not unset
+}
+g_pin="" g_hook="" g_signer="" g_install="" g_pre_src_sql="" g_neutralize_sql="" g_neutralize_check_sql="" g_narrowings="" g_widenings=""
+if [ -n "$gatefile" ]; then
+  [ -f "$gatefile" ] || { echo "gate file $gatefile not found"; exit 2; }
+  gatefile=$(realpath "$gatefile"); gateparsed=$(mktemp) && cp "$gatefile" "$gateparsed" || exit 2
+  trap 'rm -f "$gateparsed"' EXIT  # until cleanup() takes over
+  gate_file_ok "$gateparsed" "$(dirname "$gatefile")" || { rm -f "$gateparsed"; exit 2; }
+  gatesha=$(sha256sum "$gateparsed" | cut -c1-12)  # the bytes that were parsed
+fi
+presql=${g_pre_src_sql:-} install=${g_install:-}
+control=()  # why this run is not a gate
+image=${image:-odoo:$to}
+if [ "$from" = "$to" ]; then srcimage=${srcimage:-$image}; else srcimage=${srcimage:-odoo:$from}
+  [ -z "$addons" ] || [ -n "$srcaddons" ] || { echo "--src-addons is required with --addons when --from differs from --to"; exit 2; }; fi
+# canon IMAGE -> the Docker Hub spelling of the reference: no registry host[:port], no library/, no @digest, implicit
+# :latest. The pin comparison and the dpkg check judge this form; docker itself still runs the original.
+# A leading component with a "." or ":" (or "localhost") is a registry host, whatever the registry.
+canon() {
+  local r=${1%%@*}
+  if [[ $r == */* ]]; then
+    local first=${r%%/*}
+    if [[ $first == *[.:]* || $first == localhost ]]; then r=${r#*/}; fi
+  fi
+  r=${r#library/}
+  [[ $r == *:* ]] || r=$r:latest
+  echo "$r"
+}
+dated='^odoo:[0-9]+\.[0-9]+-[0-9]{8}$'
+if [ -n "$g_pin" ]; then
+  [ "$(canon "$srcimage")" = "$(canon "$g_pin")" ] || control+=("source image $srcimage is not the gate pin $g_pin")
+elif ! [[ $(canon "$srcimage") =~ $dated || $srcimage == *@sha256:* ]]; then
+  control+=("source image $srcimage is a floating tag, not a dated build or digest")
+fi
+out=${out:-${REHEARSE_HOME:-$HOME/.local/share/odoo-upgrade-rehearse}/$label/out}
+work=${REHEARSE_HOME:-$HOME/.local/share/odoo-upgrade-rehearse}/$label/work
+p=$prefix-$label
+net=$p-net db=$p-db
+umask 077  # logs and work dirs hold data derived from a production copy
+mkdir -p "$out" "$work/data/filestore" "$work/secret"
+chmod 700 "$out" "$work" || { echo "ABORT: cannot make $out and $work private"; exit 1; }  # an existing --out keeps its mode otherwise
+exec > >(tee -a "$out/rehearse.log") 2>&1
+echo "recipe: install=${install:-none} pre-src-sql=$([ -n "$presql" ] && echo "${presql//,/ }" || echo none) $([ ${#control[@]} = 0 ] && echo "gate" || echo "CONTROL, NOT A GATE: ${control[*]}")"
+echo "images: target $image source $srcimage; series $from -> $to"
+[ -z "$gatefile" ] || echo "gate-file $gatefile sha256 $gatesha"
+# creating the network claims the label atomically; a loser exits before the
+# cleanup trap exists, so it never tears down the winner's stack.
+# inhibit_ipv4 gives the bridge no host address: with --internal alone, host
+# services listening on the gateway (sshd, local relays) stay reachable.
+docker network create --internal -o com.docker.network.bridge.inhibit_ipv4=true "$net" >/dev/null ||
+  { echo "ABORT: $net exists (label in use)"; exit 1; }
+cleanup() {
+  docker rm -fv "$db" "$p-odoo" "$p-dpkg" "$p-shell" "$p-verify" "$p-egress" "$p-preflight" "$p-http" "$p-probe" $(docker ps -aq --filter "name=^$p-hook") >/dev/null 2>&1
+  docker network rm "$net" >/dev/null 2>&1
+  rm -rf "$work"; rm -f "${gateparsed:-}"
+}
+trap cleanup EXIT
+gate_pin_files() {  # private, hashed copies of every file the gate names; the run reads only these
+  local k vn f c new i=0 fs
+  mkdir -m 700 "$work/gate" || return 1
+  : > "$out/gate-files.txt"
+  for k in $GATE_FILES; do
+    vn=g_$k; [ -n "${!vn:-}" ] || continue
+    new=""; IFS=, read -ra fs <<< "${!vn}"
+    for f in "${fs[@]}"; do
+      i=$((i + 1)); c=$work/gate/$i-$(basename "$f")
+      cp "$f" "$c" && chmod 600 "$c" || return 1
+      printf '%s %s sha256 %s\n' "$k" "$f" "$(sha256sum "$c" | cut -c1-12)" >> "$out/gate-files.txt"
+      new+=${new:+,}$c
+    done
+    printf -v "$vn" '%s' "$new"
+  done
+  presql=${g_pre_src_sql:-}
+  cat "$out/gate-files.txt"
+}
+if [ -n "$gatefile" ]; then gate_pin_files || { echo "ABORT: cannot copy the gate file's files"; exit 1; }; fi
+for img in "$image" "$srcimage"; do  # a dated tag must hold the build it names
+  c=$(canon "$img")
+  if [[ $c =~ $dated ]]; then
+    want=${c#odoo:}; want=${want/-/.}
+    got=$(docker run --rm --name "$p-dpkg" --memory "$memory" --network none --entrypoint dpkg-query "$img" -W -f '${Version}' odoo 2>/dev/null)
+    [ "$got" = "$want" ] || { echo "ABORT: image $img holds odoo ${got:-unknown}, expected $want"; exit 1; }
+  fi
+done
+: > "$out/timings.tsv"
+t_all=$(date +%s)
+stage() {  # stage NAME cmd... ; records wall-clock seconds
+  local name=$1; shift; local t0; t0=$(date +%s)
+  echo "== stage $name ($(date +%FT%T%z))"
+  "$@"; local rc=$?
+  printf '%s\t%s\t%s\n' "$name" "$(( $(date +%s) - t0 ))" "$rc" >> "$out/timings.tsv"
+  return $rc
+}
+psql_db() { docker exec -i -e LC_ALL=C "$db" psql -X -q -U odoo -v ON_ERROR_STOP=1 -d "$@"; }
+die() { echo "ABORT: $*"; exit 1; }
+
+# addons mounts: target side (mounts/apath) and source side (smounts/sapath)
+addon_mounts() {  # addon_mounts PREFIX DIRS -> sets am (mount args) and ap (addons path)
+  local i=0 a adirs=(); am=() ap=""
+  [ -z "$2" ] || IFS=: read -ra adirs <<< "$2"
+  for a in "${adirs[@]}"; do
+    [ -d "$a" ] || die "addons dir $a missing"
+    am+=(-v "$(cd "$a" && pwd):/mnt/$1$i:ro"); ap+="/mnt/$1$i,"; i=$((i + 1))
+  done
+}
+addon_mounts a "$addons"; mounts=("${am[@]}"); apath=$ap
+addon_mounts s "${srcaddons:-$addons}"; smounts=("${am[@]}"); sapath="$ap/usr/lib/python3/dist-packages/odoo/addons"
+odoo_args=(--db_host "$db" --db_user odoo --db_password odoo -D /var/lib/odoo --max-cron-threads=0)
+ou_args=()
+if [ -n "$ou" ]; then
+  mounts+=(-v "$(cd "$ou" && pwd):/mnt/ou:ro"); apath+="/mnt/ou,"
+  ou_args=(--upgrade-path=/mnt/ou/openupgrade_scripts/scripts --load=base,web,openupgrade_framework)
+fi
+envs=(-e HOME=/tmp)
+if [ -n "$oulib" ]; then mounts+=(-v "$(cd "$oulib" && pwd):/mnt/oulib:ro"); envs+=(-e PYTHONPATH=/mnt/oulib); fi
+apath+="/usr/lib/python3/dist-packages/odoo/addons"
+an=(); [ -z "$analysis" ] || an=(-v "$(cd "$analysis" && pwd):/an:ro")
+odoo_run() {  # odoo_run NAME image args... (our uid, so the filestore stays ours)
+  local name=$1 img=$2; shift 2
+  docker run --rm --name "$name" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${envs[@]}" \
+    -v "$work/data:/var/lib/odoo" "${mounts[@]}" --entrypoint odoo "$img" "$@"
+}
+
+net_up() {
+  docker run -d --name "$db" --network "$net" --memory "$memory" -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo \
+    -e POSTGRES_DB=postgres "$pgimage" >/dev/null || return 1
+  for _ in $(seq 60); do docker exec "$db" pg_isready -U odoo -q && return 0; sleep 1; done
+  return 1
+}
+egress_guard() {  # the network must deny external DNS/TCP and the host before any Odoo boots
+  local f='{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}' subnet gw ours
+  read -r subnet gw < <(docker network inspect -f "$f" "$net")
+  ours=$(docker network inspect -f '{{range .Containers}}{{.IPv4Address}} {{end}}' "$net")
+  docker run --rm --name "$p-egress" --network "$net" --memory "$memory" -v "$here/tools:/t:ro" \
+    --entrypoint python3 "$image" /t/egress_guard.py "$subnet" "${gw:-none}" "$ours"
+}
+restore() {
+  docker cp "$dump" "$db:/tmp/src.dump" &&
+  psql_db postgres -c "CREATE DATABASE src" &&
+  docker exec "$db" pg_restore -U odoo -d src --no-owner --no-acl /tmp/src.dump &&
+  docker exec "$db" rm -f /tmp/src.dump &&
+  mkdir -p "$work/data/filestore/src" &&
+  tar -xzf "$fstar" -C "$work/data/filestore/src" --strip-components=1
+}
+neutralize() {  # neutralize, then the fail-closed check, then a fresh identity; a gate adds its two files
+  psql_db "$1" < "$here/sql/neutralize-copy.sql" &&
+  { [ -z "$g_neutralize_sql" ] || psql_db "$1" < "$g_neutralize_sql"; } &&
+  psql_db "$1" < "$here/sql/neutralize-check.sql" &&
+  { [ -z "$g_neutralize_check_sql" ] || psql_db "$1" < "$g_neutralize_check_sql"; } &&
+  [ "$(psql_db "$1" -At -c "SELECT value FROM ir_config_parameter WHERE key = 'database.uuid'")" != "$prod_uuid" ] &&
+  echo "neutralize $1: check PASS, database.uuid differs from the dump's"
+}
+pre_src_sql() {  # the gate's pre-upgrade data steps on the old version, then a second neutralization
+  local f
+  for f in ${presql//,/ }; do
+    [ -f "$f" ] || { echo "pre-src-sql: $f not found"; return 1; }
+    echo "pre-src-sql: $(basename "$f") sha256 $(sha256sum "$f" | cut -c1-12)"
+    psql_db src < "$f" | tee -a "$out/pre-src-sql.txt" || return 1
+  done
+  neutralize src
+}
+preflight() {  # every module installed in the dump must be on the addons path
+  # Target side of an OpenUpgrade run: a module OpenUpgrade's apriori.py merges or renames may be
+  # absent if its destination is on the path (and the manifest, when given, agrees). The source side stays strict.
+  local pv=() pa=()
+  if [ -n "$ou" ]; then
+    pa=(--apriori /mnt/ou/openupgrade_scripts/apriori.py)
+    if [ -n "$analysis" ] && [ -f "$analysis/migration-manifest.json" ]; then pv=("${an[@]}") pa+=(--manifest /an/migration-manifest.json); fi
+  fi
+  psql_db src -At -F' ' -c "SELECT name, latest_version FROM ir_module_module WHERE state = 'installed' ORDER BY 1" \
+    > "$out/installed-src.txt" || return 1
+  docker run --rm --name "$p-preflight" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${mounts[@]}" \
+    "${pv[@]}" -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$image" /t/preflight_modules.py \
+    "$apath" "$to" /out/installed-src.txt "${pa[@]}" || return 1
+  [ "$from" = "$to" ] && [ -z "$srcaddons" ] && return 0  # the source side must also find every installed module in its own code
+  docker run --rm --name "$p-preflight" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${smounts[@]}" \
+    -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$srcimage" /t/preflight_modules.py \
+    "$sapath" "$from" /out/installed-src.txt
+}
+clone() {
+  psql_db postgres -c "CREATE DATABASE mig TEMPLATE src" &&
+  cp -a "$work/data/filestore/src" "$work/data/filestore/mig"
+}
+cron_state() {  # crons that are active right now (names only)
+  psql_db "$1" -A -F' | ' -c "SELECT id, cron_name AS cron, active FROM ir_cron WHERE active ORDER BY id"
+}
+upgrade() {
+  odoo_run "$p-odoo" "$image" "${odoo_args[@]}" "${ou_args[@]}" --addons-path="$apath" -d mig -u all ${install:+-i "$install"} \
+    --stop-after-init --no-http --log-level=info > "$out/upgrade.log" 2>&1
+  local rc=$?; echo "upgrade exit $rc"; echo "$rc" > "$out/upgrade.rc"; return $rc
+}
+failure_list() {
+  psql_db mig -At -F$'\t' -c "SELECT name, state, coalesce(latest_version, '') FROM ir_module_module
+      WHERE state NOT IN ('uninstalled', 'uninstallable') ORDER BY name" > "$out/modules.tsv" || return 1
+  python3 "$here/tools/failure_list.py" "$out" "$to"
+}
+verify() {  # verify TAG [DSTDB] -> exit code of the verifier (filestore is always mig's)
+  # DST_PROBE / DST_HTTP replace the target's probe results (tamper proofs). The -u log, the OpenUpgrade
+  # checkout and the optional analysis dir explain id differences that -u makes on purpose (parity_verify.py,
+  # Explain). UPGRADE_LOG replaces the -u log (tamper 13).
+  local rd=() acc=() aa=()
+  [ -n "$ou" ] && rd=(-v "$(cd "$ou" && pwd)/openupgrade_scripts/scripts:/ou:ro")
+  [ -z "$g_narrowings" ] || { acc+=(-v "$g_narrowings:/gate/narrowings.tsv:ro"); aa+=(--narrowings /gate/narrowings.tsv); }
+  [ -z "$g_widenings" ] || { acc+=(-v "$g_widenings:/gate/widenings.tsv:ro"); aa+=(--widenings /gate/widenings.tsv); }
+  [ -z "$g_signer" ] || aa+=(--signer "$g_signer")
+  docker run --rm --name "$p-verify" --network "$net" --memory "$memory" -v "$here/tools:/t:ro" -v "$work/data/filestore:/fs:ro" \
+    -v "$out:/out" "${an[@]}" "${rd[@]}" "${acc[@]}" --user "$(id -u):$(id -g)" --entrypoint python3 "$srcimage" /t/parity_verify.py \
+    --upgrade-log "${UPGRADE_LOG:-/out/upgrade.log}" ${an:+--analysis /an} ${rd:+--removed-data /ou} "${aa[@]}" \
+    --src-dsn "host=$db dbname=src user=odoo password=odoo" --dst-dsn "host=$db dbname=${2:-mig} user=odoo password=odoo" \
+    --src-filestore /fs/src --dst-filestore /fs/mig --json "/out/parity-$1.json" \
+    --src-probe /out/probe-src.json --dst-probe "${DST_PROBE:-/out/probe-mig.json}" \
+    --src-http /out/http-src.json --dst-http "${DST_HTTP:-/out/http-mig.json}"
+}
+
+# ---- probes, always on throwaway clones (see the header)
+side() {  # side src|dst -> sets sm (mounts) and sp (addons path) for that side's code
+  if [ "$1" = src ]; then sm=("${smounts[@]}"); sp=$sapath; else sm=("${mounts[@]}"); sp=$apath; fi
+}
+odoo_shell() {  # odoo_shell DB IMAGE SIDE PREAMBLE : run probe_odoo.py inside `odoo shell`
+  side "$3"
+  { printf '%s\n' "$4"; echo "exec(open('/t/probe_odoo.py').read())"; } |
+    docker run -i --rm --name "$p-shell" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${envs[@]}" \
+      -v "$work/data:/var/lib/odoo" "${sm[@]}" -v "$here/tools:/t:ro" -v "$out:/out" -v "$work/secret:/secret" \
+      --entrypoint odoo "$2" shell "${odoo_args[@]}" --addons-path="$sp" -d "$1" --no-http
+}
+keygen() {  # the probe API key, on the neutralized src, before mig is cloned from it
+  chmod 700 "$work/secret"
+  rm -f "$work/secret"/*
+  odoo_shell src "$srcimage" src "REHEARSE_MODE = 'keygen'; REHEARSE_SECRET = '/secret'" > "$out/keygen.log" 2>&1 || return 1
+  grep "REHEARSE-PROBE" "$out/keygen.log"
+  [ -s "$work/secret/key" ] && [ -s "$work/secret/uid" ] && chmod 600 "$work/secret"/*
+}
+drop_scratch() { psql_db postgres -c "DROP DATABASE IF EXISTS $1 WITH (FORCE)" >/dev/null; rm -rf "$work/data/filestore/$1"; }
+scratch() {  # scratch NAME FROMDB : TEMPLATE clone + hardlinked filestore, neutralized and checked before any boot
+  drop_scratch "$1"
+  psql_db postgres -c "CREATE DATABASE $1 TEMPLATE $2" >/dev/null &&
+  cp -al "$work/data/filestore/$2" "$work/data/filestore/$1" &&
+  neutralize "$1" > "$out/neutralize-$1.txt" 2>&1 && tail -1 "$out/neutralize-$1.txt"
+}
+snapshot() {  # snapshot DB IMAGE SIDE /out/NAME.json [PLAN] ; a stale file from an earlier run never counts
+  local pre="REHEARSE_MODE = 'snapshot'; REHEARSE_OUT = '$4'" log rc f="$out/$(basename "$4")"
+  log="$out/shell-$(basename "$4" .json).log"
+  [ -n "${5:-}" ] && pre+="; REHEARSE_PLAN = '$5'"
+  rm -f "$f"
+  odoo_shell "$1" "$2" "$3" "$pre" > "$log" 2>&1; rc=$?
+  grep "REHEARSE-PROBE" "$log"
+  [ $rc = 0 ] && grep -q "REHEARSE-PROBE snapshot" "$log" && [ -s "$f" ]
+}
+http_side() {  # http_side DB IMAGE SIDE NAME : boot a server on DB, run http_probe.py, stop the server
+  local rc f="$out/http-$4.json"
+  side "$3"; rm -f "$f"
+  docker run -d --name "$p-http" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" "${envs[@]}" \
+    -v "$work/data:/var/lib/odoo" "${sm[@]}" --entrypoint odoo "$2" "${odoo_args[@]}" --addons-path="$sp" \
+    -d "$1" --db-filter "^$1\$" --http-port 8069 --workers 0 >/dev/null || return 1
+  docker run --rm --name "$p-probe" --network "$net" --memory "$memory" --user "$(id -u):$(id -g)" -v "$here/tools:/t:ro" \
+    -v "$work/secret:/secret:ro" -v "$out:/out" --entrypoint python3 "$2" /t/http_probe.py \
+    "http://$p-http:8069" "$1" /secret /out/probe-src.json "/out/http-$4.json"
+  rc=$?
+  docker logs "$p-http" > "$out/http-$4.server.log" 2>&1
+  docker rm -fv "$p-http" >/dev/null 2>&1  # -v: the image declares an anonymous /mnt/extra-addons volume
+  [ $rc = 0 ] && [ -s "$f" ]
+}
+http_healthy() {  # the server answered and a wrong key was refused: a refusal of the probe key is then real
+  # and the probe key got a real answer (a uid or a refusal), not a fault or a 5xx
+  python3 -c 'import json,sys; h=json.load(open(sys.argv[1])); a=h.get("apikey", {}); sys.exit(0 if h.get("health") and h["control"]["xmlrpc_uid"] is False and (a.get("xmlrpc_uid") is False or type(a.get("xmlrpc_uid")) is int) and a.get("json2") in (200, 401, 403) else 1)' "$1"
+}
+probe_side() {  # probe_side TAG FROMDB IMAGE SIDE [PLAN] -> out/probe-TAG.json, out/http-TAG.json
+  local c=${1}probe rc=0
+  scratch "$c" "$2" || return 1
+  snapshot "$c" "$3" "$4" "/out/probe-$1.json" "${5:-}" || rc=1
+  http_side "$c" "$3" "$4" "$1" || rc=1
+  drop_scratch "$c"
+  return $rc
+}
+
+proof_run() {  # proof_run NAME [DSTDB] [CHECK] : must FAIL (exit 1 and a PARITY FAIL line, not a crash).
+  # With CHECK ("area: check-name prefix") that line must be FAIL here and PASS in the untampered run.
+  local rc; verify "$1" "${2:-mig}" > "$out/proof-$1.txt" 2>&1; rc=$?
+  grep -E "^\[FAIL\]|^PARITY" "$out/proof-$1.txt" | cut -c1-200; echo "verifier exit $rc"
+  [ $rc -eq 1 ] && grep -q "^PARITY FAIL" "$out/proof-$1.txt" || return 1
+  [ -z "${3:-}" ] && return 0
+  if grep -qF "[FAIL] $3" "$out/proof-$1.txt" && grep -qF "[PASS] $3" "$out/parity.txt"; then
+    echo "targeted check FAILs (PASS untampered): $3"
+  else echo "targeted check did not FAIL, or was not PASS untampered: $3"; return 1; fi
+}
+tamper_probe() {  # tamper_probe NAME orm|http SQL CHECK : one tamper in its own scratch copy of mig
+  local rc=0
+  scratch proof mig || return 1
+  echo "   SQL: $3"
+  if psql_db proof -c "$3"; then
+    if [ "$2" = orm ]; then snapshot proof "$image" dst "/out/probe-$1.json" /out/probe-src.json || rc=1
+    else http_side proof "$image" dst "$1"; http_healthy "$out/http-$1.json" || rc=1; fi
+  else rc=1; fi
+  drop_scratch proof
+  [ $rc = 0 ] || { echo "tamper $1: could not prepare"; return 1; }
+  if [ "$2" = orm ]; then DST_PROBE=/out/probe-$1.json proof_run "$1" mig "$4"
+  else DST_HTTP=/out/http-$1.json proof_run "$1" mig "$4"; fi
+}
+b() { [ "$1" = "$2" ] && echo true || echo false; }
+widened_cell() {  # widened_cell PARITY_JSON ROLE MODEL OP : the access line lists that cell as widened, no errors
+  python3 - "$@" <<'PY'
+import json, sys
+path, role, model, op = sys.argv[1:5]
+r = next((r for r in json.load(open(path))["results"] if r["check"].startswith("no widening")), None)
+d = (r or {}).get("data") or {}
+hit = any(w.startswith(f"{role}/{model}/{op}:") for w in d.get("widened", []))
+print(f"access proof: chosen cell widened {hit}, {len(d.get('widened', []))} widened cells, {len(d.get('errors', []))} errors")
+sys.exit(0 if hit and not d.get("errors") else 1)
+PY
+}
+listed() {  # listed NAME CHECK KEY : proof-NAME's FAIL line CHECK lists KEY as unexplained, the untampered run does not
+  # (independent of the untampered verdict of that line: it may FAIL for other, real, reasons)
+  python3 - "$out/parity-$1.json" "$out/parity-run.json" "$2" "$3" <<'PY'
+import json, sys
+tampered, base, prefix, key = sys.argv[1:5]
+def keys(path, status=None):
+    for r in json.load(open(path))["results"]:
+        if f"{r['area']}: {r['check']}".startswith(prefix) and r["status"] != "INFO" and (status is None or r["status"] == status):
+            return set(((r.get("data") or {}).get("unexplained")) or [])
+    return set()
+hit, before = key in keys(tampered, "FAIL"), key in keys(base)
+print(f"cannot-pass: {prefix!r} lists {key} as unexplained: tampered {hit}, untampered {before}")
+sys.exit(0 if hit and not before else 1)
+PY
+}
+db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no boot, no cascades), KEY must be listed
+  local ok=0
+  if psql_db postgres -c "CREATE DATABASE proof TEMPLATE mig" &&
+     psql_db proof -c "SET session_replication_role = replica; $4"; then
+    proof_run "$1" proof && listed "$1" "$2" "$3" || ok=1
+  else echo "tamper $1: could not prepare the scratch copy"; ok=1; fi
+  psql_db postgres -c "DROP DATABASE IF EXISTS proof"
+  return $ok
+}
+manifest_tampers() {  # tampers 10-12: what the id explanations cover must not hide a real loss
+  local bad=0 pid aid c m f cid rid v t
+  pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
+      SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
+  if [ -n "$pid" ] && [ -n "$(psql_db src -At -c "SELECT id FROM res_partner WHERE id = $pid")" ]; then
+    echo "-- tamper 10: delete owner-less res.partner $pid (no xmlid) in a scratch copy"
+    db_tamper deleted-ownerless-row "counts: rows per model" "res.partner:$pid" "DELETE FROM res_partner WHERE id = $pid" || bad=$((bad + 1))
+  else echo "-- tamper 10: no owner-less res.partner on both sides"; bad=$((bad + 1)); fi
+  aid=""
+  while read -r c m f; do  # (psql_db is docker exec -i: each call reads /dev/null, not the list) an attachment of both sides whose parent is alive on mig and is not module data
+    [ -n "$c" ] || continue
+    t=${m//./_}
+    [ "$(psql_db mig -At -c "SELECT to_regclass('$t') IS NOT NULL" < /dev/null)" = t ] || continue
+    [ -n "$(psql_db mig -At -c "SELECT 1 FROM \"$t\" WHERE id = $f" < /dev/null)" ] || continue
+    [ -z "$(psql_db mig -At -c "SELECT 1 FROM ir_model_data d JOIN ir_module_module mm ON mm.name = d.module
+        AND mm.state = 'installed' WHERE d.model = '$m' AND d.res_id = $f" < /dev/null)" ] || continue  # as parity_verify: __export__ is no owner
+    [ -n "$(psql_db src -At -c "SELECT 1 FROM ir_attachment WHERE id = $c" < /dev/null)" ] || continue
+    aid=$c; break
+  done < <(psql_db mig -At -F' ' -c "SELECT a.id, a.res_model, a.res_id FROM ir_attachment a WHERE a.store_fname IS NOT NULL
+      AND a.res_model IS NOT NULL AND a.res_id > 0 AND (a.url IS NULL OR a.url NOT LIKE '/web/assets/%')
+      AND NOT EXISTS (SELECT 1 FROM ir_model_data d WHERE d.model = 'ir.attachment' AND d.res_id = a.id) ORDER BY a.id DESC LIMIT 1000")
+  if [ -n "$aid" ]; then
+    echo "-- tamper 11: delete attachment $aid (parent alive, not module data) in a scratch copy"
+    db_tamper deleted-live-attachment "files: attachment rows" "ir.attachment:$aid" "DELETE FROM ir_attachment WHERE id = $aid" || bad=$((bad + 1))
+  else echo "-- tamper 11: SKIP, no attachment with a live, non-module parent in this copy"; fi
+  read -r m f cid rid v < <(python3 "$here/tools/pick_tamper.py" cdvalue "$out/probe-mig.json")
+  t=${m//./_}
+  if [ -n "$m" ] && [ "$(psql_db mig -At -c "SELECT data_type FROM information_schema.columns
+      WHERE table_name = '$t' AND column_name = '$f'")" = jsonb ]; then
+    echo "-- tamper 12: change kept company-dependent $m.$f of record $rid for company $cid ($v -> $v + 97)"
+    tamper_probe changed-kept-company-field orm "UPDATE \"$t\" SET \"$f\" = coalesce(\"$f\", '{}'::jsonb) || jsonb_build_object('$cid', $v + 97) WHERE id = $rid" "" &&
+      listed changed-kept-company-field "company-dependent: other company_dependent fields" "$m.$f company $cid" || bad=$((bad + 1))
+  else echo "-- tamper 12: no numeric kept company-dependent value in a jsonb column"; bad=$((bad + 1)); fi
+  echo "manifest tampers not FAILing as required: $bad"
+  return $bad
+}
+documented_pick() {  # "model:id table module" of the first row (of a model the counts line checks) that the
+  # untampered run explained by a removed_data.md (parity-run.json "documented"; module = the doc's directory)
+  python3 - "$out/parity-run.json" <<'PY'
+import json, sys
+for d in json.load(open(sys.argv[1])).get("documented", []):
+    if d["table"] not in ("ir_attachment", "ir_model_data"):
+        print(d["key"], d["table"], d["module"])
+        break
+PY
+}
+removed_data_tampers() {  # tampers 13-14: what a removed_data.md explains must not hide a real loss
+  local bad=0 key t mod model id
+  read -r key t mod < <(documented_pick)
+  if [ -n "$key" ]; then
+    model=${key%%:*}
+    echo "-- tamper 13: $key is explained by removed_data.md of $mod; un-log $mod's migration stages (upgrade log copy)"
+    sed "s/ module $mod: Running upgrade / module rehearsetamper: Running upgrade /" "$out/upgrade.log" > "$out/upgrade-tamper13.log"
+    if [ -n "$mod" ] && ! cmp -s "$out/upgrade.log" "$out/upgrade-tamper13.log"; then
+      # both lines compare ids (counts even when a model's row count is unchanged), so both must list it
+      if UPGRADE_LOG=/out/upgrade-tamper13.log proof_run unlogged-documented-delete mig; then
+        listed unlogged-documented-delete "counts: rows per model" "$key" || bad=$((bad + 1))
+        listed unlogged-documented-delete "access: record ids of the matrix survive" "$key" || bad=$((bad + 1))
+      else bad=$((bad + 1)); fi
+    else echo "tamper 13: could not find $key's module stage"; bad=$((bad + 1)); fi
+    rm -f "$out/upgrade-tamper13.log"
+    echo "-- tamper 14: delete an owner-less kept $t row, which no logged $mod stage deleted (scratch copy)"
+    id=$(psql_db mig -At -c "SELECT t.id FROM \"$t\" t WHERE NOT EXISTS (SELECT 1 FROM ir_model_data d
+        WHERE d.model = '$model' AND d.res_id = t.id) ORDER BY t.id LIMIT 1")
+    if [ -n "$id" ] && [ -n "$(psql_db src -At -c "SELECT 1 FROM \"$t\" WHERE id = $id")" ]; then
+      db_tamper ownerless-outside-predicate "counts: rows per model" "$model:$id" "DELETE FROM \"$t\" WHERE id = $id" ||
+        bad=$((bad + 1))
+    else echo "tamper 14: SKIP, no owner-less $t row on both sides"; fi
+  else echo "-- tampers 13-14: SKIP, no row explained by a removed_data.md (none in --openupgrade, or none applies)"; fi
+  echo "removed_data tampers not FAILing as required: $bad"
+  return $bad
+}
+probe_tampers() {  # tampers 4-8; returns the number that did not FAIL as required
+  local bad=0 model op role gid cid tid ptype pid rid sql vis
+  read -r model op role gid < <(python3 "$here/tools/pick_tamper.py" cell "$out/probe-mig.json")
+  if [ -n "$model" ]; then
+    echo "-- tamper 4: widen access: a $op grant on $model, a cell role $role is denied on mig"
+    if [ "$(psql_db mig -At -c "SELECT to_regclass('ir_access') IS NOT NULL")" = t ]; then
+      # 20 schema. A group-less ir.access row is a restriction on 20 (kind = 'restriction'), so grant
+      # through every group instead: permissions are OR-ed, and every probed role is in at least one group.
+      sql="INSERT INTO ir_access (name, model_id, group_id, operation, active)
+           SELECT 'rehearse tamper', m.id, g.id, '$(case $op in create) echo c ;; read) echo r ;; write) echo u ;; unlink) echo d ;; esac)', true
+             FROM ir_model m CROSS JOIN res_groups g WHERE m.model = '$model'"
+    else
+      sql="INSERT INTO ir_model_access (name, model_id, group_id, perm_read, perm_write, perm_create, perm_unlink, active)
+           SELECT 'rehearse tamper', id, NULL, $(b "$op" read), $(b "$op" write), $(b "$op" create), $(b "$op" unlink), true
+             FROM ir_model WHERE model = '$model'"
+    fi
+    tamper_probe widened-access orm "$sql" "access: no widening" &&
+      widened_cell "$out/parity-widened-access.json" "$role" "$model" "$op" || bad=$((bad + 1))
+  else echo "-- tamper 4: no denied cell in the probe matrix"; bad=$((bad + 1)); fi
+  echo "-- tamper 5: revoke the probe API key"
+  tamper_probe revoked-key http "DELETE FROM res_users_apikeys WHERE name = 'rehearse-probe'" \
+    "apikeys: probe key authenticates on the target (XML-RPC common)" || bad=$((bad + 1))
+  grep -qF "[FAIL] apikeys: probe key authenticates on the target (/json/2)" "$out/proof-revoked-key.txt" ||
+    { echo "revoked key: the /json/2 line did not FAIL"; bad=$((bad + 1)); }
+  ptype=$(psql_db mig -At -c "SELECT data_type FROM information_schema.columns
+      WHERE table_name = 'product_template' AND column_name = 'sale_delay'")
+  cid=$(psql_db mig -At -c "SELECT min(id) FROM res_company")
+  tid=$(psql_db mig -At -c "SELECT min(id) FROM product_template")
+  if [ -n "$ptype" ] && [ -n "$tid" ]; then
+    echo "-- tamper 6: change sale_delay of product.template $tid (column type $ptype) for company $cid"
+    if [ "$ptype" = jsonb ]; then
+      sql="UPDATE product_template SET sale_delay = coalesce(sale_delay, '{}'::jsonb) || jsonb_build_object('$cid', 97) WHERE id = $tid"
+    else sql="UPDATE product_template SET sale_delay = coalesce(sale_delay, 0) + 97 WHERE id = $tid"; fi
+    tamper_probe changed-company-value orm "$sql" "company-dependent: sale_delay per company" || bad=$((bad + 1))
+  else echo "-- tamper 6: no sale_delay column or no product.template"; bad=$((bad + 1)); fi
+  pid=$(python3 "$here/tools/pick_tamper.py" page "$out/http-src.json")
+  if [ -n "$pid" ]; then
+    echo "-- tamper 7: unpublish website.page $pid"
+    tamper_probe unpublished-page http "UPDATE website_page SET is_published = false WHERE id = $pid" \
+      "website: published pages answer HTTP 200" || bad=$((bad + 1))
+  elif [ -z "$(psql_db src -At -c "SELECT 1 FROM ir_module_module WHERE name = 'website' AND state = 'installed'")" ]; then
+    echo "-- tamper 7: SKIP, website not installed on the source"  # the verifier SKIPs the page lines then too
+  else echo "-- tamper 7: no published page answers 200 on the source"; bad=$((bad + 1)); fi
+  rid=$(python3 "$here/tools/pick_tamper.py" restricted "$out/http-src.json")
+  if [ -n "$rid" ]; then
+    echo "-- tamper 8: make restricted website.page $rid public"
+    # 19 stores no visibility for a public view; 20 makes the column required, with 'public'
+    vis=$(psql_db mig -At -c "SELECT CASE WHEN is_nullable = 'NO' THEN quote_literal('public') ELSE 'NULL' END
+        FROM information_schema.columns WHERE table_name = 'ir_ui_view' AND column_name = 'visibility'")
+    tamper_probe public-restricted-page http "UPDATE website_page SET is_published = true, date_publish = NULL WHERE id = $rid;
+        UPDATE ir_ui_view SET active = true, visibility = ${vis:-NULL} WHERE id = (SELECT view_id FROM website_page WHERE id = $rid)" \
+      "website: other page answers unchanged" || bad=$((bad + 1))
+  else echo "-- tamper 8: SKIP, no restricted page refused on the source"; fi
+  echo "probe tampers not FAILing as required: $bad"
+  return $bad
+}
+cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must FAIL the verifier
+  local ok=0 ran=0 aid fname mid lid sid
+  read -r aid fname < <(psql_db mig -At -F' ' -c "SELECT id, store_fname FROM ir_attachment
+      WHERE store_fname IS NOT NULL AND (url IS NULL OR url NOT LIKE '/web/assets/%') ORDER BY id LIMIT 1")
+  if [ -n "$aid" ]; then
+    echo "-- tamper 1: mv filestore/mig/$fname aside (attachment id=$aid)"; ran=$((ran + 1))
+    mv "$work/data/filestore/mig/$fname" "$work/data/filestore/mig/$fname.rehearsebak"
+    proof_run dropped-attachment || ok=1
+    mv "$work/data/filestore/mig/$fname.rehearsebak" "$work/data/filestore/mig/$fname"
+  else echo "-- tamper 1: SKIP, no stored attachment in copy"; fi
+  mid=$(psql_db mig -At -c "SELECT min(id) FROM stock_move" 2>/dev/null)
+  if [ -n "$mid" ]; then
+    echo "-- tamper 2: UPDATE stock_move SET quantity = quantity + 1 WHERE id = $mid"; ran=$((ran + 1))
+    psql_db mig -c "UPDATE stock_move SET quantity = quantity + 1 WHERE id = $mid"
+    proof_run altered-move-qty || ok=1
+    psql_db mig -c "UPDATE stock_move SET quantity = quantity - 1 WHERE id = $mid"
+  else echo "-- tamper 2: SKIP, no stock_move in copy"; fi
+  # tamper 3 runs in a scratch copy of mig, dropped afterwards: one posted, unreconciled line
+  lid=$(psql_db mig -At -c "SELECT l.id FROM account_move_line l WHERE l.parent_state = 'posted' AND l.debit <> 0
+      AND NOT EXISTS (SELECT 1 FROM account_partial_reconcile r WHERE l.id IN (r.debit_move_id, r.credit_move_id))
+      ORDER BY l.id LIMIT 1" 2>/dev/null)
+  if [ -n "$lid" ]; then
+    echo "-- tamper 3: scratch copy proof = mig; DELETE FROM account_move_line WHERE id = $lid"; ran=$((ran + 1))
+    if psql_db postgres -c "CREATE DATABASE proof TEMPLATE mig" && psql_db proof -c "DELETE FROM account_move_line WHERE id = $lid"; then
+      proof_run deleted-move-line proof "accounting: posted debit/credit/balance" || ok=1
+    else echo "tamper 3: could not prepare the scratch copy"; ok=1; fi
+    psql_db postgres -c "DROP DATABASE IF EXISTS proof"
+  else echo "-- tamper 3: SKIP, no posted unreconciled account.move.line in copy"; fi
+  sid=$(psql_db mig -At -c "SELECT id FROM sale_subscription WHERE recurring_next_date IS NOT NULL ORDER BY id LIMIT 1" 2>/dev/null)
+  if [ -n "$sid" ]; then
+    echo "-- tamper 9: UPDATE sale_subscription SET recurring_next_date = +1 day WHERE id = $sid"; ran=$((ran + 1))
+    psql_db mig -c "UPDATE sale_subscription SET recurring_next_date = recurring_next_date + 1 WHERE id = $sid"
+    proof_run shifted-next-invoice || ok=1
+    psql_db mig -c "UPDATE sale_subscription SET recurring_next_date = recurring_next_date - 1 WHERE id = $sid"
+  else echo "-- tamper 9: SKIP, no subscription with a next invoice date in copy"; fi
+  [ $ran -gt 0 ] || { echo "cannot-pass: no tamper target in this copy"; ok=1; }
+  probe_tampers || ok=1
+  manifest_tampers || ok=1
+  removed_data_tampers || ok=1
+  echo "-- restored; verifier must PASS again"; verify restored > "$out/proof-restored.txt" 2>&1 || ok=1
+  tail -1 "$out/proof-restored.txt"
+  return $ok
+}
+
+verdict=0
+stage network net_up || die "db container did not start"
+stage egress-guard egress_guard || die "network allows egress"
+stage restore restore || die "restore failed"
+prod_uuid=$(psql_db src -At -c "SELECT value FROM ir_config_parameter WHERE key = 'database.uuid'")  # never printed
+[ -n "$prod_uuid" ] || die "dump has no database.uuid"
+gate_check_bites() {  # the gate's check SQL must RAISE on the raw restored copy, or it proves nothing
+  # Only SQLSTATE P0001 (RAISE EXCEPTION) counts: a check that errors on the raw copy for another reason (a table
+  # the gate's neutralize_sql creates, a syntax error) never showed it can catch a leftover.
+  psql_db src -v VERBOSITY=verbose < "$g_neutralize_check_sql" > "$out/gate-check-raw.txt" 2>&1
+  local rc=$?
+  if [ $rc != 0 ] && grep -q "^ERROR:  P0001:" "$out/gate-check-raw.txt"; then
+    echo "gate check SQL raises on the raw copy, as it must"; return 0; fi
+  if [ $rc = 0 ]; then echo "gate check SQL passed on the raw (not yet neutralized) copy: it cannot fail here"
+  else echo "gate check SQL failed on the raw copy without RAISE (not SQLSTATE P0001): $(grep -m1 -o 'ERROR:  [0-9A-Z]\{5\}' "$out/gate-check-raw.txt")"; fi
+  return 1
+}
+if [ -n "$g_neutralize_check_sql" ]; then stage gate-check-bites gate_check_bites || control+=("the gate's neutralize_check_sql did not RAISE on the raw copy"); fi
+stage neutralize-src neutralize src || die "src copy is not neutralized; nothing may boot"
+if [ -n "$presql" ]; then stage pre-src-sql pre_src_sql || die "pre-src-sql failed or src is not neutralized after it"; fi
+stage preflight preflight || verdict=1
+stage keygen keygen || die "probe API key not created"
+stage clone clone || die "clone failed"
+stage probe-src probe_side src src "$srcimage" src || verdict=1
+echo "-- crons active before -u:"; cron_state mig | tee "$out/crons-before-u.txt"
+stage upgrade upgrade || verdict=1
+stage failure-list failure_list || verdict=1
+reactivated=$(psql_db mig -At -c "SELECT count(*) FROM ir_cron WHERE active" 2>/dev/null)
+echo "-- crons active after -u, before re-neutralize: ${reactivated:-?}"; cron_state mig > "$out/crons-after-u.txt" 2>&1
+stage neutralize-mig neutralize mig || die "mig is not neutralized after -u: nothing else may read or boot it"
+stage probe-mig probe_side mig mig "$image" dst /out/probe-src.json || verdict=1
+stage verify verify run > "$out/parity.txt" 2>&1; vrc=$?
+cat "$out/parity.txt"; [ $vrc -eq 0 ] || verdict=1
+if [ "$proof" = 1 ]; then stage cannot-pass-proof cannot_pass || verdict=1; fi
+# the gate's hook (mandatory once named), then REHEARSE_HOOK=FILE extras; before cleanup.
+# A library that fails to load, or a named hook whose stage never ran, is a FAIL.
+. "$here/bin/hooks.sh" || { verdict=1; echo "FAIL: cannot load bin/hooks.sh"; }
+run_hooks
+if [ -n "$g_hook" ]; then
+  grep -qE "^hook-gate"$'\t' "$out/timings.tsv" 2>/dev/null || { verdict=1; echo "FAIL: the gate's hook stage NOT RUN"; }
+fi
+total=$(( $(date +%s) - t_all ))
+chmod -R go-rwx "$out"  # probe JSON is written by container processes with their own umask
+
+{
+  echo "# Rehearsal $label"; echo
+  echo "- from $from to $to, image $image (source side $srcimage), openupgrade ${ou:-none}"
+  [ -z "$gatefile" ] || { echo "- gate file $gatefile sha256 $gatesha; the run used private copies of its files:"
+    sed 's/^/  - /' "$out/gate-files.txt"; }
+  echo "- dump $(basename "$dump"), filestore $(basename "$fstar"), postgres $pgimage"
+  [ -z "$presql" ] || echo "- pre-upgrade SQL on src: $(for f in ${presql//,/ }; do printf '%s ' "$(basename "$f")"; done)"
+  echo "- neutralize check: src $(awk -F'\t' '$1=="neutralize-src"{print ($3==0?"PASS":"FAIL")}' "$out/timings.tsv"), mig after -u $(awk -F'\t' '$1=="neutralize-mig"{print ($3==0?"PASS":"FAIL")}' "$out/timings.tsv"); crons -u re-activated: ${reactivated:-?}"
+  echo "- $(grep -m1 'missing from the addons path' "$out/rehearse.log" | cut -c1-300)"
+  urc=$(cat "$out/upgrade.rc" 2>/dev/null)
+  if [ "$urc" = 0 ]; then echo "- upgrade exit 0, parity $(tail -1 "$out/parity.txt")"
+  else echo "- upgrade exit $urc, parity n/a: upgrade did not complete (raw: $(tail -1 "$out/parity.txt"))"; fi
+  echo "- images: target $image $(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || echo unresolved); source $srcimage $(docker image inspect --format '{{.Id}}' "$srcimage" 2>/dev/null || echo unresolved)"
+  echo "- recipe: install ${install:-none}; hook $([ -n "$g_hook" ] && awk -F'\t' '/^hook-gate\t/{print "rc " $3}' "$out/timings.tsv" | grep . || echo none)"
+  if [ "$proof" = 1 ]; then echo "- cannot-pass proof: $(awk -F'\t' '$1=="cannot-pass-proof"{print ($3==0?"held":"DID NOT HOLD")}' "$out/timings.tsv")"; fi
+  if [ ${#control[@]} = 0 ]; then echo "- verdict $([ $verdict = 0 ] && echo PASS || echo FAIL), total ${total}s"
+  else echo "- verdict $([ $verdict = 0 ] && echo PASS || echo FAIL) (control, not a gate: ${control[*]}), total ${total}s"; fi; echo
+  echo "| stage | seconds | rc |"; echo "|---|---|---|"
+  awk -F'\t' '{printf "| %s | %s | %s |\n", $1, $2, $3}' "$out/timings.tsv"
+} > "$out/report.md"
+cat "$out/report.md"
+exit $verdict

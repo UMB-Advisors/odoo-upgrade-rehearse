@@ -1,0 +1,5 @@
+# Renames that 20.0's own migration makes on purpose (parity_verify.py check_uom: INFO, not FAIL).
+# Only the listed record (by xmlid), field and language may change, and only from -> to; any other
+# change to that record, or the same change to another record, still FAILs.
+# Columns (tab-separated): model	module.xmlid	field	language	from	to	source
+uom.uom	uom.product_uom_ton	name	en_US	Ton	t	OpenUpgrade uom/20.0.1.0/post-migration.py: renames the unit while it keeps its 19.0 name

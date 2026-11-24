@@ -1,0 +1,11 @@
+# Documented access narrowings (parity_verify.py --narrowings; the gate file's narrowings=).
+# A cell (role, model, op) that loses access on the migrated copy FAILs unless a row covers it.
+# Columns (tab-separated): model	op (create|read|write|unlink|*)	role (user id on YOUR copy|*)	max records	reason
+# The rows below are EXAMPLE rows for the database make-demo-db.sh builds with DEMO=0 (roles 2 = admin,
+# 3 = public user), observed on 19.0-20260723 -> 20.0 (image 0550719a) with OpenUpgrade. They document what
+# the 20.0 access rules remove; they are not a decision for any real copy. Bounds are the observed counts.
+res.lang	create	2	93	20.0 grants res.lang only r (base.group_everyone) and ru (base.group_system): base/security/ir.access.csv:52-53; 19.0 gave group_system crud (base/security/ir.model.access.csv:72)
+res.lang	unlink	2	93	as res.lang create: no d for any group in 20.0 base/security/ir.access.csv:52-53
+res.partner.bank	unlink	2	0	20.0 base.group_partner_manager gets cru, not d (base/security/ir.access.csv:62); 19.0 gave crud (base/security/ir.model.access.csv:78); the table is empty on this copy
+payment.method	read	3	0	20.0 payment grants payment.method only to base.group_system plus a provider restriction (payment/security/ir.access.csv:7-8); 19.0 gave base.group_public read (payment/security/ir.model.access.csv:5)
+mail.message	write	2	1	20.0 mail.message write follows write access on the message's document (mail/security/ir.access.csv:7, res_access_write); observed: message 1 on discuss.channel 1 is no longer writable by admin

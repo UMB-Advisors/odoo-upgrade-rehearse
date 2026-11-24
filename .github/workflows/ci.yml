@@ -1,0 +1,47 @@
+name: ci
+
+# The unit and database tests on every pull request and push, against a postgres:16 service.
+# tests/run-tests.sh fails the job if any test skips (the database tests skip without REHEARSE_TEST_PG).
+# The rehearsal itself (docker, Odoo images, a database copy) is not run here: it needs a docker host
+# and tens of minutes per copy; run it where your copies live and keep its report as evidence.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install psycopg2, PyYAML and psql
+        run: |
+          python -m pip install psycopg2-binary==2.9.10 PyYAML==6.0.2
+          command -v psql || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+      - name: bash syntax
+        run: for f in bin/odoo-upgrade-rehearse bin/hooks.sh tests/run-tests.sh examples/demo/*.sh; do bash -n "$f"; done
+      - name: tests (a skipped database test fails)
+        env:
+          REHEARSE_TEST_PG: host=127.0.0.1 port=5432 user=postgres password=ci dbname=postgres
+          LC_ALL: C
+        run: bash tests/run-tests.sh
