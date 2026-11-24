@@ -184,7 +184,7 @@ LOG_XMLID = re.compile(r"odoo\.addons\.base\.models\.ir_model: Deleting (\d+)@(\
 # OpenUpgrade's logged_query of a delete by id (merge_records, delete_records_safely_by_xml_id, scripts), matched
 # against the whole logged statement (header line plus continuation lines, whitespace collapsed): only a RETURNING
 # clause may follow the id list (it deletes nothing more), so a wider statement is a predicate
-SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)(?: RETURNING [\w", ]+)?\s*;?$')
+SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)(?: RETURNING [\w", .*]+)?\s*;?$')
 LOG_DEL = re.compile(r"^(\S+)\s*/\s*(\S+)\s*/\s*(\S+) \([^)]*\)\s*:\s*DEL\b")
 # children that point at their owner by (model column, id column) instead of a foreign key
 # any other OpenUpgrade logged DELETE (a predicate, not ids): named in FAIL lines; an explanation only for
