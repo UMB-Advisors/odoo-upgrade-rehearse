@@ -183,8 +183,9 @@ LOG_UNLINK = re.compile(r"odoo\.models\.unlink: User #\d+ deleted (\S+) records 
 LOG_XMLID = re.compile(r"odoo\.addons\.base\.models\.ir_model: Deleting (\d+)@(\S+) \((\S+)\)")
 # OpenUpgrade's logged_query of a delete by id (merge_records, delete_records_safely_by_xml_id, scripts), matched
 # against the whole logged statement (header line plus continuation lines, whitespace collapsed): only a RETURNING
-# clause may follow the id list (it deletes nothing more), so a wider statement is a predicate
-SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)(?: RETURNING [\w", .*]+)?\s*;?$')
+# clause may follow the id list (it deletes nothing more, whatever it returns: any other row gone stays unexplained), so
+# a wider statement, or a second one, is a predicate
+SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)(?: RETURNING [^;]+)?\s*;?$')
 LOG_DEL = re.compile(r"^(\S+)\s*/\s*(\S+)\s*/\s*(\S+) \([^)]*\)\s*:\s*DEL\b")
 # children that point at their owner by (model column, id column) instead of a foreign key
 # any other OpenUpgrade logged DELETE (a predicate, not ids): named in FAIL lines; an explanation only for
@@ -582,17 +583,20 @@ class Explain:
     def _origin_names(text, known):
         """the origin names a 'Migrated from v19 (...)' text lists, as a list of names that all exist in KNOWN (a name
         may itself contain ', '), or None when no split of it names only known origins"""
-        tokens = text.split(", ")
+        tokens, memo = text.split(", "), {}
 
-        def split(i):
+        def split(i):  # memoized: a suffix that cannot be split is tried once, not once per way of reaching it
             if i == len(tokens):
                 return []
-            for j in range(len(tokens), i, -1):
-                if ", ".join(tokens[i:j]) in known:
-                    rest = split(j)
-                    if rest is not None:
-                        return [", ".join(tokens[i:j])] + rest
-            return None
+            if i not in memo:
+                memo[i] = None
+                for j in range(len(tokens), i, -1):
+                    if ", ".join(tokens[i:j]) in known:
+                        rest = split(j)
+                        if rest is not None:
+                            memo[i] = [", ".join(tokens[i:j])] + rest
+                            break
+            return memo[i]
         return split(0) if len(tokens) <= 40 else None
 
     def migrated_access(self, rid):

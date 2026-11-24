@@ -312,6 +312,20 @@ class TestManifestClassification(unittest.TestCase):
         res = self.counts(src, dst.replace("custom rule, custom, acl", "custom rule, other, acl"), self.BASE_END)
         self.assertIn("ir.access:10", self.line(res, "rows per model")["data"]["unexplained"], res)  # 'other' is no origin
 
+    def test_splitting_an_origin_list_is_not_exponential(self):
+        # B4: names 'a', 'a, a', ... make every prefix a candidate; an unknown last token must not cost 2**n lookups
+        class Counted(set):
+            calls = 0
+
+            def __contains__(self, x):
+                Counted.calls += 1
+                return set.__contains__(self, x)
+        n = 18
+        known = Counted(", ".join(["a"] * k) for k in range(1, n + 1))
+        self.assertIsNone(pv.Explain._origin_names(", ".join(["a"] * n + ["zz"]), known))
+        self.assertLess(Counted.calls, 2000)
+        self.assertEqual(pv.Explain._origin_names("a, a, a", known), ["a, a, a"])
+
     def test_a_cascade_fk_to_module_data_is_no_owner_of_a_new_row(self):
         # B2: a new owner-less row whose cascade FK points at module data (an ir.filters row with action_id on a module
         # action) FAILs; a (model, res_id) message of module data stays explained

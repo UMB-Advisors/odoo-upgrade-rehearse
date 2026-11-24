@@ -197,6 +197,19 @@ class TestGateFile(Case):
                 self.assertFalse(re.search(r"docker run|--entrypoint|odoo_run|odoo_shell|snapshot |http_side |probe_side ", line),
                                  f"bin line {n} runs a container by tag: {line.strip()}")
 
+    def test_the_same_tag_on_both_sides_checks_each_id_it_resolved(self):
+        # #10: source and target on one dated tag resolve separately; a tag moved between the two lookups gives two
+        # ids, and the dated-build check must run on each of them, not twice on the target's
+        with open(os.path.join(self.t, "bin", "docker"), "w") as f:
+            f.write("#!/usr/bin/env bash\necho \"$*\" >> \"$STUB_LOG\"\n"
+                    "if [ \"$1 $2\" = \"image inspect\" ]; then n=$(( $(cat \"$STUB_LOG.n\" 2>/dev/null || echo 0) + 1 ))\n"
+                    "  echo $n > \"$STUB_LOG.n\"; printf 'sha256:%064d\\n' $n; exit 0; fi\n"
+                    "case \" $* \" in *\" dpkg-query \"*) echo 19.0.20260101; exit 0 ;; esac\n"
+                    "[ \"$1\" = network ] && [ \"$2\" = create ] && exit 0\nexit 1\n")
+        self.rehearse("--from", "19.0", "--to", "19.0", "--to-image", SRC)
+        ids = re.findall(r"dpkg-query (sha256:[0-9]{64}) ", text_of(self.log))
+        self.assertEqual(sorted(set(ids)), ["sha256:" + "%064d" % 1, "sha256:" + "%064d" % 2], text_of(self.log))
+
     def test_a_pin_naming_a_floating_tag_is_a_control(self):
         _, recipe, _ = self.rehearse("--gate-file", self.gate(pin="odoo:19.0"), src="odoo:19.0")
         self.assertIn("CONTROL, NOT A GATE: source image odoo:19.0 is a floating tag", recipe)

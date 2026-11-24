@@ -216,7 +216,7 @@ class TestRemovedDataExplains(unittest.TestCase):
         r, _, _ = self.counts(CHAT, tgt, stage("mail") + head + " DELETE FROM discuss_channel\n WHERE id IN (6)\n")
         self.assertNotIn("discuss.channel:6", r["data"]["unexplained"], r)
         # a RETURNING clause deletes nothing more: still a delete of chat 9 only
-        for ret in ("id", "*", "discuss_channel.id"):
+        for ret in ("id", "*", "discuss_channel.id", "(id)", "id::integer", "id AS gone"):
             r, _, _ = self.counts(CHAT, tgt, stage("mail") + head + f" DELETE FROM discuss_channel WHERE id IN (9) RETURNING {ret}\n")
             self.assertIn("discuss.channel:6", r["data"]["unexplained"], ret)
 

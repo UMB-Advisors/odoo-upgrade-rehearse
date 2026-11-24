@@ -248,11 +248,11 @@ if [[ $g_pin == *@sha256:* ]]; then  # the pin's digest, checked again on the id
   ids=" $(docker image inspect --format '{{.Id}} {{range .RepoDigests}}{{.}} {{end}}' "$srcimage_id" 2>/dev/null) "
   [[ $ids == *" ${g_pin##*@} "* || $ids == *"@${g_pin##*@} "* ]] || [ $pindigest = 0 ] || die "image $srcimage is no longer the gate pin's digest"
 fi
-for img in "$image" "$srcimage"; do  # a dated tag must hold the build it names
+for pair in "$image $image_id" "$srcimage $srcimage_id"; do  # a dated tag must hold the build it names, on each id resolved
+  read -r img ref <<< "$pair"
   c=$(canon "$img"); c=${c##*/}  # a mirror's dated tag is checked too
   if [[ $c =~ $dated ]]; then
     want=${c#odoo:}; want=${want/-/.}
-    ref=$image_id; [ "$img" = "$image" ] || ref=$srcimage_id
     got=$(docker run --rm --name "$p-dpkg" --memory "$memory" --network none --entrypoint dpkg-query "$ref" -W -f '${Version}' odoo 2>/dev/null)
     [ "$got" = "$want" ] || { echo "ABORT: image $img holds odoo ${got:-unknown}, expected $want"; exit 1; }
   fi
