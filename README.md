@@ -45,12 +45,15 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
      (an xmlid of an installed module, created after the upgrade started) or hangs it off such a row
      through its `res_model`/`res_id` (or `model`/`res_id`) pair: a message, attachment or follower of a
      module record. A cascade foreign key to module data is no owner: a copied row would pass.
-     `ir.access` rows have one more explanation and lose the second: a row base 20.0's end-migration made
-     from your custom 19.0 ACLs and record rules is explained only when the source's own rows derive it: the
-     name `Migrated from v19 (...)` lists rows the source has (at least one custom), the row's group is a
-     group of one of them or one that implies it, its domain is a listed rule's domain, and every operation
-     is a permission of a listed row that gives that group and domain; one row per group, model and
-     domain. Its group or model is never treated as its owner. Anything else FAILs.
+     `ir.access` rows have one more explanation and lose the second: base 20.0's end-migration makes rows from
+     your custom 19.0 ACLs and record rules, and the verifier reruns that `ir_access()` on the source's own
+     data. The migrated rows must equal what it makes, by group, model, domain, operations and origin names
+     (one row per group, model and domain): a row it does not make FAILs, and so does a row it makes that is
+     absent. Where the migration's result depends on an unordered query (which ACL wrote a key last, whether
+     a rule may build on a key another rule made), the rows may follow either reading; nothing else is let by.
+     Its group or model is never treated as its owner. Each model is read from its own table (the probe
+     snapshot lists every model's `_table`; without a probe, core's `ir_act_*` and the like come from a
+     built-in map).
    - **Accounting:** posted debit, credit, balance and amount_currency per account, month, company and
      currency, plus each posted move's total.
    - **Stock:** each stock move's quantity, unit and state; quants; lots; BoM lines; units of measure.
@@ -97,6 +100,9 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    - a copy of a row whose cascade foreign key points at module data (no xmlid)
    - a forged `Migrated from v19 (<a custom source ACL>)` row for a group that ACL does not give (SKIP when
      the source has no custom ACL)
+   - three shapes only a rebuild of `ir_access()` catches: a read row and the write row under a rule's
+     domain merged into one unrestricted row, a create row from a rule no ACL grants create, and a module
+     ACL padded with a custom one (each SKIPs when the source lacks its rows)
 
    After the last tamper, the untampered verifier must PASS again. That also shows the in-place tampers
    were reverted.

@@ -23,6 +23,7 @@ Snapshot contents:
              SQL views get record-level checks too: on 19->20 a view whose ids are
              row numbers can show a spurious widening, which must be investigated
   model_ids  ids per model (ranges)
+  tables     {model: _table} of every non-abstract model of the registry, custom modules included
   access     [role][model][op] = [acl, accessible id ranges, raising id ranges].
              When the record-level check raises for the whole set, the set is
              bisected until every record either resolves or raises on its own, so
@@ -200,6 +201,8 @@ def snapshot():
         ids_by_model[name] = ids or []
     snap["model_ids"] = {m: _ranges(i) for m, i in ids_by_model.items()}
     snap["views"] = sorted(VIEWS)
+    # every concrete model's own table (a model may set _table), for the verifier's id diff of rows per model
+    snap["tables"] = {name: env[name]._table for name in sorted(env.registry) if not env[name]._abstract}
 
     # ---- effective access
     t1 = time.time()

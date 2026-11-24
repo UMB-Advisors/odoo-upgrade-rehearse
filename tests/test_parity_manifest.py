@@ -73,10 +73,10 @@ class TestManifestClassification(unittest.TestCase):
             f.write(LOG_HEAD + log)
         return pv.Explain(s, d, path, None, {})
 
-    def counts(self, src, dst, log=""):
+    def counts(self, src, dst, log="", renames=None, tables=None):
         s, d = self.db(src), self.db(dst)
         run = pv.Run()
-        pv.check_counts(run, s, d, self.explain(s, d, log), {})
+        pv.check_counts(run, s, d, self.explain(s, d, log), renames or {}, **({"tables": tables} if tables else {}))
         return run.results
 
     @staticmethod
@@ -227,6 +227,55 @@ class TestManifestClassification(unittest.TestCase):
         self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
         self.assertIn("created by -u", self.info(res)[0]["detail"])
 
+    def test_a_source_view_or_missing_table_does_not_hide_the_target_table(self):
+        # the source line skipped a view or a missing table before it compared anything, and the target loop then
+        # skipped the model because the source registers it: a stored row 99 with no owner passed
+        models = "INSERT INTO ir_model (model, transient) VALUES ('x.report', false), ('x.nothing', false);"
+        dst = (models + f"CREATE TABLE x_report (id int PRIMARY KEY, create_date timestamp); INSERT INTO x_report VALUES (99, {NEW});"
+               f"CREATE TABLE x_nothing (id int PRIMARY KEY, create_date timestamp); INSERT INTO x_nothing VALUES (98, {NEW});")
+        res = self.counts(models + "CREATE VIEW x_report AS SELECT 1::int AS id;", dst)
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.nothing:98", "x.report:99"]), res)
+        owned = ("INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.report', 99, 'mod', 'n99'),"
+                 " ('x.nothing', 98, 'mod', 'n98');")
+        res = self.counts(models + "CREATE VIEW x_report AS SELECT 1::int AS id;", dst + owned)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)  # explained, so the row diff ran
+
+    def test_an_empty_successor_of_a_view_is_compared(self):
+        # an empty successor was skipped because a predecessor still had rows, though that predecessor is a
+        # view that no line compared
+        models = "INSERT INTO ir_model (model, transient) VALUES ('x.report', false), ('x.stored', false);"
+        src = models + "CREATE VIEW x_report AS SELECT 1::int AS id; CREATE TABLE x_stored (id int PRIMARY KEY, create_date timestamp);"
+        dst = models + f"CREATE TABLE x_stored (id int PRIMARY KEY, create_date timestamp); INSERT INTO x_stored VALUES (99, {NEW});"
+        res = self.counts(src, dst, renames={"x.report": "x.stored"})
+        r = self.line(res, "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.stored:99"]), res)
+
+    ACTIONS = ("INSERT INTO ir_model (model, transient) VALUES ('ir.actions.server', false);"
+               "CREATE TABLE ir_actions (id int PRIMARY KEY, create_date timestamp);"
+               "CREATE TABLE ir_act_server (id int PRIMARY KEY, create_date timestamp);"
+               f"INSERT INTO ir_actions VALUES (1, {OLD}); INSERT INTO ir_act_server VALUES (1, {OLD});")
+
+    def test_rows_of_a_model_with_its_own_table_name_are_compared(self):
+        # the table was always model.replace('.', '_'): ir.actions.server is ir_act_server, which nothing read
+        src = self.ACTIONS
+        dst = self.ACTIONS + f"INSERT INTO ir_actions VALUES (99, {NEW}); INSERT INTO ir_act_server VALUES (99, {NEW});"
+        r = self.line(self.counts(src, dst), "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["ir.actions.server:99"]), r)
+        owned = dst + "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.actions.server', 99, 'mod', 'act');"
+        self.assertEqual(self.line(self.counts(src, owned), "rows per model")["status"], "PASS")
+        gone = self.line(self.counts(src, self.ACTIONS.replace("INSERT INTO ir_act_server VALUES (1,", "SELECT 0 WHERE false; --")),
+                         "rows per model")
+        self.assertEqual(gone["status"], "FAIL", gone)  # a row lost from ir_act_server is a gone id
+
+    def test_a_table_the_probe_names_is_compared(self):
+        # a model with a custom _table that no map knows is read from the probe snapshot's tables
+        models = "INSERT INTO ir_model (model, transient) VALUES ('x.custom', false);"
+        base = models + f"CREATE TABLE x_weird (id int PRIMARY KEY, create_date timestamp); INSERT INTO x_weird VALUES (1, {OLD});"
+        tables = ({"x.custom": "x_weird"}, {"x.custom": "x_weird"})
+        r = self.line(self.counts(base, base + f"INSERT INTO x_weird VALUES (5, {NEW});", tables=tables), "rows per model")
+        self.assertEqual((r["status"], r["data"]["unexplained"]), ("FAIL", ["x.custom:5"]), r)
+
     ACL_SRC = ("CREATE TABLE ir_model_access (id int PRIMARY KEY, name text, model_id int, group_id int, active bool,"
                " perm_create bool, perm_read bool, perm_write bool, perm_unlink bool);"
                "CREATE TABLE ir_rule (id int PRIMARY KEY, name text, model_id int, active bool, domain_force text,"
@@ -270,8 +319,13 @@ class TestManifestClassification(unittest.TestCase):
         # that its origins do not derive (group, domain or operation) FAIL
         res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST, self.BASE_END)
         r = self.line(res, "rows per model")
+        # ir_access() on this source, derived by hand: ACL 5 (custom, group 7: read, write) and ACL 6 (module, group 7:
+        # read) write the keys (7|9|10, m, r) and ACL 5 (7|9|10, m, u), where 9 and 10 imply 7; rule 8 gives (7, m, u)
+        # the domain [x]. Postprocess drops the keys of 9 and 10 (no domain, not added by hand: an implying group
+        # keeps nothing of its own), keeps (7, m, r) (ACL 5 is custom: allow all) and (7, m, u) under [x]. So exactly
+        # two rows: group 7 NULL r (origin ACL 5 or 6, whichever wrote the key last) and group 7 [x] u (rule 8 + ACL 5)
         self.assertEqual((r["status"], r["data"]["unexplained"]),
-                         ("FAIL", [f"ir.access:{i}" for i in (11, 12, 13, 14, 15, 16, 17)]), res)
+                         ("FAIL", [f"ir.access:{i}" for i in (11, 13, 14, 15, 16, 17, 18)]), res)
         detail = " ".join(i["detail"] for i in self.info(res))
         self.assertIn("migrated by base end-migration from custom 19 access on x.thing", detail)
         res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST)  # no end-migration stage in the log: nothing was migrated
@@ -289,10 +343,78 @@ class TestManifestClassification(unittest.TestCase):
             dst = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0] + f"INSERT INTO ir_access VALUES {fake[:-1]}, {NEW});"
             res = self.counts(self.GROUPS + self.ACL_SRC, dst, self.BASE_END)
             self.assertEqual(self.line(res, "rows per model")["data"]["unexplained"], ["ir.access:15"], (fake, res))
-        ok = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0] \
-            + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});"
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        ok = head + (f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'r', {NEW}),"
+                     f" (16, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', 'u', {NEW});")
         self.assertEqual(self.line(self.counts(self.GROUPS + self.ACL_SRC, ok, self.BASE_END), "rows per model")["status"],
-                         "PASS")  # the derivable twin of the forged rows
+                         "PASS")  # the two rows ir_access() makes: the derivable twin of the forged rows
+        # H1(a): one unrestricted 'ru' row, though the custom write rule restricts the write to [x]
+        a = head + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});"
+        self.assertEqual(self.line(self.counts(self.GROUPS + self.ACL_SRC, a, self.BASE_END), "rows per model")
+                         ["data"]["unexplained"], ["ir.access:15"])
+
+    # ---- migrated access, derived exactly (H1)
+    def access_verdict(self, src, dst, log=BASE_END, extra=""):
+        users = "CREATE TABLE res_groups_users_rel (gid int, uid int);"
+        s, d = self.db(self.GROUPS + src + users), self.db(dst + users)
+        run = pv.Run()
+        pv.check_access(run, s, d, self.explain(s, d, log))
+        return self.line(run.results, "migrated ir.access rows")
+
+    TWO = (f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'r', {NEW}),"
+           f" (16, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', 'u', {NEW});")
+
+    def test_the_migrated_access_rows_must_equal_what_ir_access_makes(self):
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        r = self.access_verdict(self.ACL_SRC, head + self.TWO)
+        self.assertEqual(r["status"], "PASS", r)
+        # a row ir_access() makes is absent: a custom ACL that stopped granting
+        r = self.access_verdict(self.ACL_SRC, head + self.TWO.split("),")[0] + ");")
+        self.assertEqual(r["status"], "FAIL", r)
+        self.assertIn("1 expected rows absent", r["detail"])
+        # a surplus row, a second row for one key, and no row at all
+        r = self.access_verdict(self.ACL_SRC, head + self.TWO[:-1]
+                                + f", (17, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'r', {NEW});")
+        self.assertEqual((r["status"], r["data"]["unexpected"][0][:12]), ("FAIL", "ir.access:17"), r)
+        self.assertEqual(self.access_verdict(self.ACL_SRC, head)["status"], "FAIL")
+
+    def test_h1_an_operation_a_source_rule_restricts_is_not_unrestricted(self):
+        # H1(a): 'ru' with no domain, though the custom write rule limits the write to [x]
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        r = self.access_verdict(self.ACL_SRC, head + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});")
+        self.assertEqual(r["status"], "FAIL", r)
+        self.assertIn("unexpected ir.access:15", r["detail"])
+
+    def test_h1_a_rule_without_a_granting_acl_makes_no_row(self):
+        # H1(b): a custom rule on create for group 7, but no ACL grants create to 7 (or anyone): ir_access() skips the key
+        src = self.ACL_SRC + "INSERT INTO ir_rule VALUES (20, 'rule only', 1, true, '[z]', true, false, false, false);" \
+                             "INSERT INTO rule_group_rel VALUES (20, 7);"
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        self.assertEqual(self.access_verdict(src, head + self.TWO)["status"], "PASS")  # nothing is made for it
+        r = self.access_verdict(src, head + self.TWO[:-1]
+                                + f", (17, 'Migrated from v19 (rule only)', 7, 1, '[z]', 'c', {NEW});")
+        self.assertEqual((r["status"], r["data"]["unexpected"][0][:12]), ("FAIL", "ir.access:17"), r)
+
+    def test_h1_a_module_acl_padded_with_an_unrelated_custom_origin_is_no_row(self):
+        # H1(c): a module ACL for group 8 (no custom ACL or rule for it): ir_access() makes nothing for group 8, so a
+        # row naming it with an unrelated custom origin is a forgery, not a migration
+        src = self.ACL_SRC + ("INSERT INTO ir_model_access VALUES (21, 'module acl8', 1, 8, true, false, true, false, false);"
+                              "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.model.access', 21, 'mod', 'acl8');")
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        self.assertEqual(self.access_verdict(src, head + self.TWO)["status"], "PASS")
+        r = self.access_verdict(src, head + self.TWO[:-1]
+                                + f", (17, 'Migrated from v19 (module acl8, custom acl)', 8, 1, NULL, 'r', {NEW});")
+        self.assertEqual((r["status"], r["data"]["unexpected"][0][:12]), ("FAIL", "ir.access:17"), r)
+
+    def test_h1_a_null_res_id_among_module_xmlids_changes_what_ir_access_reads(self):
+        # custom_record() is `id NOT IN (...)`: one NULL res_id in ir_model_data makes it NULL, so every ACL is manual and
+        # every rule is left out: ACL 5 now gives group 7 an unrestricted 'ru' row and rule 8 gives nothing
+        src = self.ACL_SRC + "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.rule', NULL, 'mod', 'broken');"
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        self.assertEqual(self.access_verdict(src, head + self.TWO)["status"], "FAIL")
+        self.assertEqual(self.access_verdict(
+            src, head + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});")["status"],
+            "PASS")
 
     def test_a_log_line_that_only_ends_like_the_base_stage_does_not_start_it(self):
         # B5: the stage line is anchored to the migration logger; a message that merely ends with its text is not it
@@ -308,7 +430,6 @@ class TestManifestClassification(unittest.TestCase):
         res = self.counts(src, dst, self.BASE_END)
         un = self.line(res, "rows per model")["data"]["unexplained"]
         self.assertNotIn("ir.access:10", un, res)
-        self.assertNotIn("ir.access:18", un, res)
         res = self.counts(src, dst.replace("custom rule, custom, acl", "custom rule, other, acl"), self.BASE_END)
         self.assertIn("ir.access:10", self.line(res, "rows per model")["data"]["unexplained"], res)  # 'other' is no origin
 
@@ -322,9 +443,14 @@ class TestManifestClassification(unittest.TestCase):
                 return set.__contains__(self, x)
         n = 18
         known = Counted(", ".join(["a"] * k) for k in range(1, n + 1))
-        self.assertIsNone(pv.Explain._origin_names(", ".join(["a"] * n + ["zz"]), known))
+        self.assertEqual(pv.Explain._origin_names(", ".join(["a"] * n + ["zz"]), known), [])
         self.assertLess(Counted.calls, 2000)
-        self.assertEqual(pv.Explain._origin_names("a, a, a", known), ["a, a, a"])
+        self.assertIn(frozenset({"a, a, a"}), pv.Explain._origin_names("a, a, a", known))
+
+    def test_a_long_origin_list_is_split_not_refused(self):
+        # 41 origins used to fail closed at the 40-token cap, though every one is a known name
+        known = {f"acl {i}" for i in range(41)}
+        self.assertEqual(pv.Explain._origin_names(", ".join(sorted(known)), known), [frozenset(known)])
 
     def test_a_cascade_fk_to_module_data_is_no_owner_of_a_new_row(self):
         # B2: a new owner-less row whose cascade FK points at module data (an ir.filters row with action_id on a module
@@ -400,10 +526,10 @@ class TestManifestClassification(unittest.TestCase):
     ATT = ("CREATE TABLE ir_attachment (id int PRIMARY KEY, store_fname text, checksum text, res_model text, name text,"
            " res_id int, res_field text, db_datas bytea, url text, create_date timestamp, write_date timestamp);")
 
-    def files(self, src, dst, log=""):
+    def files(self, src, dst, log="", fs=None):
         s, d = self.db(self.ATT + src), self.db(self.ATT + dst)
         run = pv.Run()
-        pv.check_files(run, s, d, self.tmp, self.tmp, self.explain(s, d, log))
+        pv.check_files(run, s, d, fs or self.tmp, fs or self.tmp, self.explain(s, d, log))
         return run.results
 
     def test_attachment_of_a_removed_parent_is_info_of_a_live_parent_fails(self):
@@ -419,13 +545,70 @@ class TestManifestClassification(unittest.TestCase):
 
     def test_the_file_of_an_attachment_the_upgrade_created_is_checked(self):
         src = f"INSERT INTO x_thing VALUES (1, {OLD});" + self.OWNED
-        dst = src + (f"INSERT INTO ir_attachment VALUES (11, 'ab/missing-attachment', 'c', 'x.thing', 'new', 1, NULL,"
+        dst = src + (f"INSERT INTO ir_attachment VALUES (11, 'ab/0000000000000000000000000000000000000001', 'c', 'x.thing', 'new', 1, NULL,"
                      f" NULL, NULL, {NEW}, {NEW});")
         res = self.files(src, dst)
         self.assertEqual(self.line(res, "attachment rows")["status"], "PASS", res)  # the new row is explained
         r = self.line(res, "every migrated attachment")
         self.assertEqual(r["status"], "FAIL", res)
-        self.assertIn("id=11 ab/missing-attachment: file missing", r["detail"])
+        self.assertIn("id=11 ab/0000000000000000000000000000000000000001: file missing", r["detail"])
+
+    HEX = "ab/0123456789abcdef0123456789abcdef01234567"
+
+    def stored(self, content=b"x"):
+        """a filestore with the file HEX; -> (dir, sha1)"""
+        fs = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(os.path.join(fs, "ab"))
+        with open(os.path.join(fs, self.HEX), "wb") as f:
+            f.write(content)
+        return fs, pv.sha1(os.path.join(fs, self.HEX))
+
+    def new_attachment(self, fname, checksum, url="NULL", ident=11):
+        base = f"INSERT INTO x_thing VALUES (1, {OLD});" + self.OWNED
+        q = lambda v: "NULL" if v is None else f"'{v}'"
+        return base, base + (f"INSERT INTO ir_attachment VALUES ({ident}, {q(fname)}, {q(checksum)}, 'x.thing', 'new', 1, NULL,"
+                             f" NULL, {url}, {NEW}, {NEW});")
+
+    def test_a_store_fname_that_leaves_the_filestore_is_no_file(self):
+        # join() drops the filestore for an absolute name and isfile() follows `..` and symlinks
+        fs, digest = self.stored()
+        outside = os.path.join(self.tmp, "outside-file")
+        with open(outside, "wb") as f:
+            f.write(b"x")
+        os.makedirs(os.path.join(fs, "cd"))
+        os.symlink(outside, os.path.join(fs, "cd", "0123456789abcdef0123456789abcdef01234567"))
+        os.symlink(os.path.join(fs, "ab"), os.path.join(fs, "ef"))
+        for fname, why in ((self.HEX, None), ("../outside-file", "not an Odoo store_fname"), (outside, "not an Odoo store_fname"),
+                           ("cd/0123456789abcdef0123456789abcdef01234567", "a symlink"),
+                           ("ef/0123456789abcdef0123456789abcdef01234567", "a symlink"), ("ab/xyz", "not an Odoo store_fname")):
+            src, dst = self.new_attachment(fname, digest)
+            r = self.line(self.files(src, dst, fs=fs), "every migrated attachment")
+            if why:
+                self.assertEqual(r["status"], "FAIL", (fname, r))
+                self.assertIn(why, r["detail"], (fname, r))
+            else:
+                self.assertEqual(r["status"], "PASS", (fname, r))
+
+    def test_a_null_checksum_hashes_nothing_unless_the_source_row_was_the_same(self):
+        # a NULL checksum skipped the sha1; a new row without one is unchecked, a legacy row the source held so is not
+        fs, _ = self.stored()
+        src, dst = self.new_attachment(self.HEX, None)
+        r = self.line(self.files(src, dst, fs=fs), "every migrated attachment")
+        self.assertEqual(r["status"], "FAIL", r)
+        self.assertIn("no checksum", r["detail"])
+        legacy = src + f"INSERT INTO ir_attachment VALUES (12, '{self.HEX}', NULL, 'x.thing', 'old', 1, NULL, NULL, NULL, {OLD}, {OLD});"
+        res = self.files(legacy, legacy, fs=fs)
+        self.assertEqual(self.line(res, "every migrated attachment")["status"], "PASS", res)
+
+    def test_an_asset_bundle_row_is_not_diffed_but_its_file_is_resolved(self):
+        # url /web/assets/% left the file loop with the row diff, so a bundle row with no file passed
+        fs, digest = self.stored()
+        src, dst = self.new_attachment("ab/ffffffffffffffffffffffffffffffffffffffff", digest, url="'/web/assets/x/web.min.js'")
+        res = self.files(src, dst, fs=fs)
+        self.assertEqual(self.line(res, "attachment rows")["status"], "PASS", res)
+        r = self.line(res, "every migrated attachment")
+        self.assertEqual(r["status"], "FAIL", res)
+        self.assertIn("file missing", r["detail"])
 
     # ---- api keys
     KEYS = ("ALTER TABLE ir_module_module ADD COLUMN latest_version text;"
@@ -434,6 +617,15 @@ class TestManifestClassification(unittest.TestCase):
             " expiration_date timestamp, index text, key text);"
             "INSERT INTO res_users_apikeys VALUES (12, 'rehearse-probe', 2, NULL, NULL, 'i12', 'h12'),"
             " (13, 'rehearse-probe', 2, NULL, NULL, 'i13', 'h13');")
+
+    def test_a_key_only_the_target_has_fails(self):
+        # only the source's ids were walked, so a key added on the target passed
+        s, d = self.db(self.KEYS), self.db(self.KEYS + "INSERT INTO res_users_apikeys VALUES (999, 'backdoor', 2, 'rpc', NULL, 'i9', 'h9');")
+        run = pv.Run()
+        pv.check_apikey_rows(run, s, d)
+        r = self.line(run.results, "existing key rows")
+        self.assertEqual(r["status"], "FAIL", run.results)
+        self.assertIn("999", r["detail"])
 
     def test_a_real_key_named_like_the_probe_key_is_compared(self):
         s, d = self.db(self.KEYS), self.db(self.KEYS.replace("'h12'", "'changed'"))

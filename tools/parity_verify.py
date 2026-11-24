@@ -11,7 +11,7 @@ Runs anywhere psycopg2 is importable (the odoo images ship it).
 Checks implemented today (each reports PASS/FAIL):
   counts       rows per model, compared by id even when the count is unchanged: every model the
                source registers, and every model only the target registers (all its rows are new
-               ids) (documented exclusions only;
+               ids) (documented exclusions only; each model's own table, from the probe's `tables` or MODEL_TABLES;
                SQL-view report models are skipped: their rows are computed, not stored)
   accounting   posted debit/credit/balance per account per month; posted move count;
                amount_total per posted move
@@ -32,15 +32,17 @@ Checks implemented today (each reports PASS/FAIL):
   apikeys      the probe key made on the neutralized source authenticates on both
                sides via XML-RPC common and /json/2; a wrong key is refused. Existing
                key rows keep owner, expiry and hash, and their scope (a 19 NULL scope
-               must arrive as 'rpc' on 20, the only scope 20 accepts for RPC)
+               must arrive as 'rpc' on 20, the only scope 20 accepts for RPC); a key only the target has FAILs
   company-dependent  sale_delay, qty_available and every company_dependent field,
                read per company context, identical on both sides
   website      no probed page gets a transport error or a 5xx on either side; every
                published, public page (+ "/") answering 200 on the source answers 200
                on the target; every other page, restricted ones included, keeps its
                status and Location
-  files        EVERY ir.attachment with a store_fname: row survives with the same
-               checksum, and the file exists in both filestores with that sha1
+  files        EVERY ir.attachment with a store_fname (asset bundles included): row survives with the same
+               checksum, and the file exists in both filestores with that sha1; the name must be Odoo's
+               xx/<40 hex>, a plain file (no symlink) inside the filestore, and a NULL checksum FAILs unless
+               the source held that row the same way
   business     subscription_oca: stages, templates, subscriptions, lines and next invoice dates
                unchanged; none paused by the update (runs only when sale_subscription exists)
 The probe checks fail closed: a missing probe file, an empty matrix, page list or
@@ -87,6 +89,7 @@ import csv
 import datetime
 import glob
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -213,6 +216,70 @@ REF_PAIRS = {"ir.attachment": ("res_model", "res_id"), "mail.message": ("model",
              "mail.followers": ("res_model", "res_id")}
 
 
+def simulate_ir_access(acls, rules, implied, everyone, widest):
+    """OpenUpgrade base 20.0.1.3 end-migration ir_access() on plain data (preview base/20.0.1.3/end-migration.py):
+    _ir_access_get_v19_permissions, _ir_access_postprocess_accesstuple2domains, then one ir.access per
+    (group, model, domain). ACLS [(name, model, gid, perms, manual)], RULES [(name, model, gid, perms, domain)], IMPLIED
+    {gid: groups it implies, itself included} (res.groups.all_implied_ids), EVERYONE base.group_everyone's id.
+    The migration's result depends on the order of unordered SELECTs in two places only, so it is run in the two
+    extreme ways: WIDEST False lets a rule use only the keys the ACLs made, True also those other rules made.
+    -> {(gid, model, domain): (operations, {op: (origin names an ACL wrote, names of the rules that gave the domain)})}"""
+    by = collections.defaultdict(set)  # all_implied_by_ids: the groups that imply a group, itself included
+    for g, hs in implied.items():
+        for h in hs:
+            by[h].add(g)
+    k2d, manual = {}, set()  # key (gid, model, op) -> {"o": origin names, "d": {domain: rule names}}
+    for name, model, gid, perms, man in acls:
+        for op in perms:
+            if man:
+                manual.add((gid, model, op))
+            for g in (sorted(by[gid] | {gid}) if gid is not None else [None]):
+                k2d.setdefault((g, model, op), {"o": set(), "d": {}})["o"].add(name)
+    base = set(k2d)
+    changed = True
+    while changed:
+        changed = False
+        for name, model, gid, perms, dom in rules:
+            for op in perms:
+                key, gk = (gid, model, op), (None, model, op)
+                avail = k2d if widest else base
+                if key not in k2d:
+                    if gk in avail:
+                        k2d[key] = {"o": set(k2d[gk]["o"]), "d": {}}
+                    elif gid is None and any(m == model and o == op for (_g, m, o) in avail):
+                        k2d[key] = {"o": set().union(*(k2d[k]["o"] for k in avail if k[1] == model and k[2] == op)), "d": {}}
+                    else:
+                        continue
+                    changed = True
+                if name not in k2d[key]["d"].setdefault(dom, set()):
+                    k2d[key]["d"][dom].add(name)
+                    changed = True
+        changed = changed and widest
+    v19 = set(k2d)
+    for key in list(k2d):
+        doms = k2d[key]["d"]
+        if not doms and key not in manual:
+            del k2d[key]
+            continue
+        gid = key[0]
+        for g in (implied.get(gid, {gid}) - {gid}) if gid is not None else ():
+            if (g,) + key[1:] in k2d:
+                for dom in k2d[(g,) + key[1:]]["d"]:
+                    doms.pop(dom, None)
+        if not doms:
+            if key in manual:  # an empty (allow all) permission stays only when the user added it
+                if gid is None and not any(k[1:] == key[1:] and k != key for k in v19) and everyone is not None:
+                    k2d[(everyone,) + key[1:]] = k2d.pop(key)
+            else:
+                del k2d[key]
+    ops = {}
+    for (gid, model, op), v in k2d.items():
+        for dom in (v["d"] or [None]):
+            ops[(gid, model, dom)] = "".join(o for o in "crud" if o == op or o in ops.get((gid, model, dom), ""))
+    return {key: (o, {c: (frozenset(k2d[(key[0], key[1], c)]["o"]), frozenset(k2d[(key[0], key[1], c)]["d"].get(key[2], ())))
+                      for c in o}) for key, o in ops.items()}
+
+
 def fam(model):
     """ir.actions.* share one id sequence (and the ir_actions parent table): one id space."""
     return "ir.actions" if model.startswith("ir.actions.") else model
@@ -313,7 +380,7 @@ class Explain:
         self.cr = {"src": s, "dst": d}
         self.ids, self.rows, self.fks, self.memo_gone, self.memo_new, self.tmodel = {}, {}, {}, {}, {}, {}
         self.refs = {}  # (side, family, id) -> (model, id) of the reference pair (res_model/res_id) the row hangs off, or None
-        self.access_migrated = None  # ir.access id -> reason, for migrated_access()
+        self.access_state = None  # see _access_state()
         self.docs, self.doc_errors, self.doc_why, self.doc_used = removed_data or [], [], {}, {}
         self.doc_sets = {}  # doc path -> {set name: ids}, as computed for this database pair
         self._documented()
@@ -535,118 +602,155 @@ class Explain:
                 return self.split_of[rid]
         return None
 
-    def _access_origins(self):
-        """the source's active ir.model.access and the custom ir.rule that base 20.0 ir_access() reads, as
-        {(model, name): [{"kind", "custom", "groups" {id or None}, "domain", "perms" "crud"}]}, and the groups
-        that imply each group id (all_implied_by_ids)"""
+    def _access_inputs(self):
+        """the source rows base 20.0 end-migration ir_access() reads: ([(name, model, gid, perms, manual)] active
+        ir.model.access, [(name, model, gid, perms, domain)] one per (custom active ir.rule, group); no group is None,
+        the group relations of the source and of the target as {gid: groups it implies, itself included}
+        custom_record() is `id NOT IN (xmlids of other modules)`, so one NULL res_id there makes it NULL: every ACL
+        is manual and every rule is left out; the NULL is kept here (no `res_id IS NOT NULL`)."""
         mods = ", ".join(f"'{m}'" for m in CUSTOM_XMLID_MODULES)
         perm = lambda r: "".join(c for c, v in zip("crud", r) if v)
-        origins = {}
-        for aid, model, name, gid, p, custom in [(r[0], r[1], r[2], r[3], perm(r[4:8]), r[8]) for r in q(self.s, f"""
-                SELECT a.id, m.model, a.name, a.group_id, a.perm_create, a.perm_read, a.perm_write, a.perm_unlink,
-                       a.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access'
-                                    AND res_id IS NOT NULL AND module NOT IN ({mods}))
-                  FROM ir_model_access a JOIN ir_model m ON m.id = a.model_id WHERE a.active""")]:
-            origins.setdefault((model, name), []).append(
-                {"kind": "acl", "custom": custom, "groups": {gid}, "domain": None, "perms": p})
-        rules = {}
-        for rid, model, name, dom, p in [(r[0], r[1], r[2], r[3], perm(r[4:8])) for r in q(self.s, f"""
-                SELECT r.id, m.model, COALESCE(r.name, 'ir.rule,' || r.id), r.domain_force,
-                       r.perm_create, r.perm_read, r.perm_write, r.perm_unlink
-                  FROM ir_rule r JOIN ir_model m ON m.id = r.model_id
-                 WHERE r.active AND (r.perm_create OR r.perm_read OR r.perm_write OR r.perm_unlink)
-                   AND r.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.rule'
-                                    AND res_id IS NOT NULL AND module NOT IN ({mods}))""")]:
-            rules[rid] = {"kind": "rule", "custom": True, "groups": set(), "domain": dom, "perms": p}
-            origins.setdefault((model, name), []).append(rules[rid])
-        for rid, gid in q(self.s, "SELECT rule_group_id, group_id FROM rule_group_rel"):
-            if rid in rules:
-                rules[rid]["groups"].add(gid)
-        for r in rules.values():
-            r["groups"] = r["groups"] or {None}
-        implied_by = {}  # group id -> ids of the groups that imply it, transitively (not itself)
-        if table_exists(self.s, "res_groups_implied_rel"):
+
+        def real(model):  # ids with an xmlid of a module outside CUSTOM_XMLID_MODULES, and whether one res_id is NULL
+            rows = q(self.s, f"SELECT res_id FROM ir_model_data WHERE model = %s AND module NOT IN ({mods})", (model,))
+            return {r[0] for r in rows if r[0] is not None}, any(r[0] is None for r in rows)
+        acl_real, _ = real("ir.model.access")
+        rule_real, rule_null = real("ir.rule")
+        acls = [(r[0], r[1], r[2], perm(r[3:7]), r[7] not in acl_real) for r in q(self.s, """
+                SELECT a.name, m.model, a.group_id, a.perm_create, a.perm_read, a.perm_write, a.perm_unlink, a.id
+                  FROM ir_model_access a JOIN ir_model m ON m.id = a.model_id WHERE a.active ORDER BY a.id""")]
+        rules = []
+        if not rule_null:
+            for rid, model, name, dom, gid, p in [(r[0], r[1], r[2], r[3], r[4], perm(r[5:9])) for r in q(self.s, """
+                    SELECT r.id, m.model, COALESCE(r.name, 'ir.rule,' || r.id), r.domain_force, g.group_id,
+                           r.perm_create, r.perm_read, r.perm_write, r.perm_unlink
+                      FROM ir_rule r JOIN ir_model m ON m.id = r.model_id
+                      LEFT JOIN rule_group_rel g ON g.rule_group_id = r.id
+                     WHERE r.active AND (r.perm_create OR r.perm_read OR r.perm_write OR r.perm_unlink)
+                     ORDER BY r.id, g.group_id""")]:
+                if rid not in rule_real:
+                    rules.append((name, model, gid, p, dom))
+
+        def implied(cr):
             direct = collections.defaultdict(set)
-            for gid, hid in q(self.s, "SELECT gid, hid FROM res_groups_implied_rel"):
-                direct[hid].add(gid)
-            for g in direct:
-                seen, todo = set(), list(direct[g])
+            if table_exists(cr, "res_groups_implied_rel"):
+                for gid, hid in q(cr, "SELECT gid, hid FROM res_groups_implied_rel"):
+                    direct[gid].add(hid)
+            out = {}
+            for g in list(direct):
+                seen, todo = {g}, [g]
                 while todo:
-                    x = todo.pop()
-                    if x not in seen:
-                        seen.add(x)
-                        todo += direct.get(x, ())
-                implied_by[g] = seen - {g}
-        return origins, implied_by
+                    for h in direct.get(todo.pop(), ()):
+                        if h not in seen:
+                            seen.add(h)
+                            todo.append(h)
+                out[g] = seen
+            return out
+        return acls, rules, implied(self.s), implied(self.d)
+
+    def _access_expected(self):
+        """what ir_access() makes from the source data, as the variants it cannot pin down from the data: the group
+        relations as the source has them or as the target ends up with them, and the rules applied one by one in an
+        order that lets a key a rule made serve a later rule or not. -> [{(gid, model, domain): (ops, slots)}]"""
+        acls, rules, src_rel, dst_rel = self._access_inputs()
+        everyone = q(self.d, "SELECT res_id FROM ir_model_data WHERE model = 'res.groups' AND module = 'base' "
+                             "AND name = 'group_everyone'")
+        everyone = everyone[0][0] if len(everyone) == 1 else None
+        variants = []
+        for rel in (src_rel, dst_rel):
+            for widest in (False, True):
+                v = simulate_ir_access(acls, rules, rel, everyone, widest)
+                if v not in variants:
+                    variants.append(v)
+        return variants
 
     @staticmethod
-    def _origin_names(text, known):
-        """the origin names a 'Migrated from v19 (...)' text lists, as a list of names that all exist in KNOWN (a name
-        may itself contain ', '), or None when no split of it names only known origins"""
-        tokens, memo = text.split(", "), {}
+    def _origin_names(text, known, cap=20000):
+        """every way the origin list TEXT of a 'Migrated from v19 (...)' name splits into distinct names of KNOWN (a name
+        may itself contain ', '), as frozensets; [] when none does. Memoized, and cut off after CAP steps (no split)"""
+        tokens = text.split(", ")
+        n, memo, steps, out = len(tokens), {}, [0], []
 
-        def split(i):  # memoized: a suffix that cannot be split is tried once, not once per way of reaching it
-            if i == len(tokens):
-                return []
+        def ok(i):  # the suffix from token i splits into known names (ignoring that a name may not repeat)
+            if i == n:
+                return True
             if i not in memo:
-                memo[i] = None
-                for j in range(len(tokens), i, -1):
-                    if ", ".join(tokens[i:j]) in known:
-                        rest = split(j)
-                        if rest is not None:
-                            memo[i] = [", ".join(tokens[i:j])] + rest
-                            break
+                memo[i] = False
+                memo[i] = any(", ".join(tokens[i:j]) in known and ok(j) for j in range(i + 1, n + 1))
             return memo[i]
-        return split(0) if len(tokens) <= 40 else None
+
+        def walk(i, used):
+            steps[0] += 1
+            if steps[0] > cap:
+                return
+            if i == n:
+                out.append(frozenset(used))
+                return
+            for j in range(i + 1, n + 1):
+                name = ", ".join(tokens[i:j])
+                if name in known and name not in used and ok(j):
+                    walk(j, used | {name})
+        if ok(0):
+            walk(0, frozenset())
+        return out
+
+    @staticmethod
+    def _access_name_ok(name, slots):
+        """NAME is 'Migrated from v19 (ORIGINS)' and ORIGINS is what ir_access() lists for these operation SLOTS: the
+        names of every rule that gave the domain, and per operation one ACL (or propagating) origin that last wrote the key"""
+        m = MIGRATED_ACCESS.match(name or "")
+        if not m:
+            return False
+        rules = frozenset().union(*(r for _, r in slots.values()))
+        known = rules.union(*(c for c, _ in slots.values()))
+        for origins in Explain._origin_names(m.group(1), known):
+            pools = [sorted(c & origins) for c, _ in slots.values()]
+            if all(pools) and any(rules | set(pick) == origins for pick in itertools.product(*pools)):
+                return True
+        return False
+
+    def _access_state(self):
+        """compare the owner-less target ir.access rows with what ir_access() makes from the source data:
+        -> None when this database pair has no ir.access / 19 access tables, else
+        (expected row count, {ir.access id: reason} explained, [missing expected row texts], [unmatched row texts]).
+        The target's rows must equal ONE variant of _access_expected() exactly (group, model, domain, operations and
+        origin names; one row per key): the variant with the fewest differences is the one reported"""
+        if self.access_state is not None:
+            return self.access_state or None
+        self.access_state = False
+        if (not all(table_exists(self.s, t) for t in ("ir_model_access", "ir_rule", "rule_group_rel"))
+                or not table_exists(self.d, "ir_access") or "operation" not in columns(self.d, "ir_access")):
+            return None
+        rows = [r for r in q(self.d, """SELECT a.id, a.name, m.model, a.group_id, a.domain, a.operation
+                    FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id""")
+                if not self.owner("dst", "ir.access", r[0])]
+        best = None
+        for variant in self._access_expected():
+            seen, matched, extra = {}, {}, []
+            for aid, name, model, gid, dom, op in rows:
+                key = (gid, model, dom)
+                exp = variant.get(key)
+                if exp and key not in seen and (op or "") == exp[0] and self._access_name_ok(name, exp[1]):
+                    seen[key] = aid
+                    matched[aid] = f"{model}[{op}] group {gid} domain {dom}"
+                else:
+                    extra.append(f"ir.access:{aid} {name!r} {model}[{op}] group {gid} domain {dom}")
+            missing = [f"{m}[{exp[0]}] group {g} domain {dom}" for (g, m, dom), exp in variant.items() if (g, m, dom) not in seen]
+            if best is None or len(missing) + len(extra) < len(best[1]) + len(best[2]):
+                best = (len(variant), missing, extra, matched)
+        n, missing, extra, matched = best
+        why = {aid: (f"migrated by base end-migration from custom 19 access on {desc.split('[')[0]} "
+                     f"(ir_access() of the source, upgrade.log:{self.base_end})") for aid, desc in matched.items()
+               } if self.base_end is not None else {}
+        self.access_state = (n, why, missing, extra)
+        return self.access_state
 
     def migrated_access(self, rid):
-        """an owner-less target ir.access row that base 20.0 end-migration ir_access() made from custom 19 access.
-        The log shows that stage, and the row is derived from the origin rows it names (never from its name alone):
-        - its name is 'Migrated from v19 (ORIGINS)' and every origin is an active source ir.model.access, or a custom
-          active ir.rule, on the row's model; at least one is custom (OpenUpgrade's custom_record: no xmlid outside
-          __export__/__custom__/studio_customization);
-        - its group is a group of an origin (an ACL's group, a rule's groups), a group that implies one of them, or,
-          for an origin with no group, no group or base.group_everyone;
-        - its domain is the domain_force of an origin rule, or empty when an origin ACL (or a rule with no domain) is
-          the source of an unrestricted row;
-        - each of its operations (c r u d) is a permission of an origin that supplies that group-and-domain shape;
-        - it is the only, or lowest, owner-less row for its (group, model, domain), as ir_access() makes one per key.
-        Its group_id and model_id are references, never an owner: nothing else explains an owner-less ir.access row."""
-        if self.access_migrated is None:
-            self.access_migrated = {}
-            if (self.base_end is None or not all(table_exists(self.s, t) for t in ("ir_model_access", "ir_rule", "rule_group_rel"))
-                    or not table_exists(self.d, "ir_access") or "operation" not in columns(self.d, "ir_access")):
-                return None
-            origins, implied_by = self._access_origins()
-            everyone = {r[0] for r in q(self.d, "SELECT res_id FROM ir_model_data WHERE model = 'res.groups' "
-                                                 "AND module = 'base' AND name = 'group_everyone'")}
-            first = {}
-            for aid, name, model, gid, dom, op, key in q(self.d, """SELECT a.id, a.name, m.model, a.group_id, a.domain, a.operation,
-                    ROW(a.group_id, a.model_id, a.domain)::text FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id"""):
-                if self.owner("dst", "ir.access", aid):
-                    continue
-                mm = MIGRATED_ACCESS.match(name or "")
-                known = {n for (m, n) in origins if m == model}
-                names = self._origin_names(mm.group(1), known) if mm else None
-                recs = [r for n in names or () for r in origins[(model, n)]]
-                if key in first or not recs or not any(r["custom"] for r in recs) or not self._access_derives(
-                        recs, gid, dom, op or "", implied_by, everyone):
-                    first.setdefault(key, aid)
-                    continue
-                first[key] = aid
-                self.access_migrated[aid] = (f"migrated by base end-migration from custom 19 access on {model} "
-                                             f"({mm.group(1)}; upgrade.log:{self.base_end})")
-        return self.access_migrated.get(rid)
-
-    @staticmethod
-    def _access_derives(recs, gid, dom, op, implied_by, everyone):
-        """the row (group GID, domain DOM, operations OP) is what ir_access() makes from the origin rows RECS"""
-        def reaches(r):
-            return gid in r["groups"] or any(g is not None and gid in implied_by.get(g, ()) for g in r["groups"]) \
-                or (None in r["groups"] and (gid is None or gid in everyone))
-        shape = [r for r in recs if reaches(r) and (r["domain"] == dom if dom is not None
-                                                     else r["kind"] == "acl" or not r["domain"])]
-        return bool(op) and all(c in "crud" for c in op) and all(any(c in r["perms"] for r in shape) for c in op)
+        """why the owner-less target ir.access row RID may exist: base 20.0 end-migration made it. The log shows that
+        stage, and the row is one ir_access() makes from the source data (see _access_state), by group, model, domain,
+        operations and origin names. Its group_id and model_id are references, never an owner."""
+        st = self._access_state()
+        return st[1].get(rid) if st else None
 
     def _same_image(self, kept, aid):
         """target attachment AID has the res_field and checksum of an attachment of source payment.method KEPT"""
@@ -894,30 +998,44 @@ def report(run, area, name, bad, info, keys, explained_name=None, data=None):
                 "; ".join(info[:20]) + (f" (+{len(info) - 20} more)" if len(info) > 20 else ""), info=True)
 
 
-def check_counts(run, s, d, ex=None, renames=None):
+# models whose _table is not model.replace(".", "_") in Odoo 19 and 20 core (grep `_table =` over both images); a
+# probe snapshot's "tables" (every registered model's _table, custom modules included) overrides this
+MODEL_TABLES = {
+    "ir.actions.actions": "ir_actions", "ir.actions.act_window": "ir_act_window", "ir.actions.act_url": "ir_act_url",
+    "ir.actions.server": "ir_act_server", "ir.actions.client": "ir_act_client", "ir.actions.report": "ir_act_report_xml",
+    "project.task.stage.personal": "project_task_user_rel",
+}
+
+
+def check_counts(run, s, d, ex=None, renames=None, tables=None):
+    """TABLES: (source, target) {model: _table} from the probe snapshots, or None (the core map and the dotted name)"""
     models = q(s, "SELECT model FROM ir_model WHERE NOT transient ORDER BY model")
     renames = renames or {}
     bad, info, keys = [], [], []
-    checked, compared = 0, set()  # compared: target tables a source model's line already covers
+    checked, compared, own = 0, set(), set()  # compared: target tables a source model's line covers; own: tables a model's own line did
+
+    def tab(side, model):
+        return (tables[side] if tables else {}).get(model) or MODEL_TABLES.get(model) or model.replace(".", "_")
     for (model,) in models:
         if model in COUNT_EXCLUDE:
             continue
-        table = model.replace(".", "_")
-        if not table_exists(s, table) or is_view(s, table):
+        table = tab(0, model)
+        if not table_exists(s, table) or is_view(s, table) or table in own:
             continue
+        own.add(table)
         n = q(s, f'SELECT count(*) FROM "{table}"')[0][0]
         if not n:  # empty on the source: every target row is new and must be explained like any other new id
-            if any(succ == model and pred not in COUNT_EXCLUDE and table_exists(s, pred.replace(".", "_"))
-                   and not table_exists(d, pred.replace(".", "_"))
-                   and q(s, f'SELECT count(*) FROM "{pred.replace(".", "_")}"')[0][0]
+            if any(succ == model and pred not in COUNT_EXCLUDE and table_exists(s, tab(0, pred))
+                   and not is_view(s, tab(0, pred)) and not table_exists(d, tab(1, pred))
+                   and q(s, f'SELECT count(*) FROM "{tab(0, pred)}"')[0][0]
                    for pred, succ in renames.items()):
                 continue  # a renamed model with rows was compared against this table: its line has these ids
-            tmodel, ttable = model, table
-            if not table_exists(d, table):  # renamed: its successor's rows, unless the successor has its own line
+            tmodel, ttable = model, tab(1, model)
+            if not table_exists(d, ttable):  # renamed: its successor's rows, unless the successor has its own line
                 succ = renames.get(model)
-                if not succ or succ == "-" or table_exists(s, succ.replace(".", "_")):
+                if not succ or succ == "-" or table_exists(s, tab(0, succ)):
                     continue
-                tmodel, ttable = succ, succ.replace(".", "_")
+                tmodel, ttable = succ, tab(1, succ)
             if (not table_exists(d, ttable) or is_view(d, ttable) or "id" not in columns(s, table)
                     or "id" not in columns(d, ttable)):
                 continue
@@ -932,22 +1050,22 @@ def check_counts(run, s, d, ex=None, renames=None):
                 keys += k
             continue
         checked += 1
-        tmodel, ttable = model, table
-        if not table_exists(d, table):
+        tmodel, ttable = model, tab(1, model)
+        if not table_exists(d, ttable):
             succ = renames.get(model)
             if succ == "-":
                 info.append(f"{model}: {n} -> model removed in 20 (model_renames.tsv)")
                 continue
-            if not succ or not table_exists(d, succ.replace(".", "_")):
+            if not succ or not table_exists(d, tab(1, succ)):
                 bad.append(f"{model}: {n} -> None")
                 keys.append(f"{model}:*")
                 continue
-            if table_exists(s, succ.replace(".", "_")) and q(s, f'SELECT count(*) FROM "{succ.replace(".", "_")}"')[0][0]:
+            if table_exists(s, tab(0, succ)) and q(s, f'SELECT count(*) FROM "{tab(0, succ)}"')[0][0]:
                 # a merge into a model that already had rows: ids are not comparable here, and what
                 # it brought in shows up as new rows on the successor's own line
                 info.append(f"{model}: {n} -> merged into {succ} (model_renames.tsv)")
                 continue
-            tmodel, ttable = succ, succ.replace(".", "_")
+            tmodel, ttable = succ, tab(1, succ)
         compared.add(ttable)
         m = q(d, f'SELECT count(*) FROM "{ttable}"')[0][0]
         label = f"{model}: {n} -> {m}" + (f" (at {tmodel})" if tmodel != model else "")
@@ -965,25 +1083,25 @@ def check_counts(run, s, d, ex=None, renames=None):
         if i:
             info.append(f"{label}: {i}")
         keys += k
-    # models only the target registers (new in the target version, or successors no source line covers):
-    # every target row is a new id and must be explained like any other
-    known = {r[0] for r in models}
+    # models only the target registers, and models whose source line compared nothing (no table, a view, a successor
+    # no predecessor line covered): a target table no line compared holds new ids, each explained or FAIL
     for (model,) in q(d, "SELECT model FROM ir_model WHERE NOT transient ORDER BY model"):
-        table = model.replace(".", "_")
-        if (model in known or model in COUNT_EXCLUDE or table in compared or not table_exists(d, table)
-                or is_view(d, table)):
+        table = tab(1, model)
+        if (model in COUNT_EXCLUDE or table in compared or not table_exists(d, table) or is_view(d, table)):
             continue
         m = q(d, f'SELECT count(*) FROM "{table}"')[0][0]
         if not m:
             continue
+        compared.add(table)
         checked += 1
         label = f"{model}: new on the target, 0 -> {m}"
         if "id" not in columns(d, table):
             bad.append(label + " (no id column)")
             keys.append(f"{model}:*")
             continue
-        sids = ({r[0] for r in q(s, f'SELECT id FROM "{table}"')}  # a table the source has without registering it
-                if table_exists(s, table) and "id" in columns(s, table) else set())
+        stable = tab(0, model)  # the source's own relation, when it is a real table (a view's ids are row numbers)
+        sids = ({r[0] for r in q(s, f'SELECT id FROM "{stable}"')}
+                if table_exists(s, stable) and not is_view(s, stable) and "id" in columns(s, stable) else set())
         dids = {r[0] for r in q(d, f'SELECT id FROM "{table}"')}
         b, i, k = id_diff(ex, model, model, sids - dids, dids - sids)
         if b:
@@ -1170,6 +1288,14 @@ def check_access(run, s, d, ex=None):
     run.add("access", "users per group", a == b, diff_rows(a, b))
     if r and a == b:
         run.add("access", "users per group: differences explained by -u (upgrade.log)", True, r[2], info=True)
+    st = ex._access_state() if ex else None
+    if st:
+        n, _why, missing, extra = st
+        bad = [f"missing {m}" for m in missing[:10]] + [f"unexpected {x}" for x in extra[:10]]
+        run.add("access", f"migrated ir.access rows equal what base 20 ir_access() makes from the source's custom access "
+                f"({n} expected)", not missing and not extra,
+                f"{len(missing)} expected rows absent, {len(extra)} rows not expected: " + "; ".join(bad) if bad else None,
+                data={"missing": missing, "unexpected": extra})
 
 
 def sha1(path):
@@ -1180,13 +1306,32 @@ def sha1(path):
     return h.hexdigest()
 
 
+STORE_FNAME = re.compile(r"[0-9a-f]{2}/[0-9a-f]{40}")
+
+
+def stored_file_error(fs, fname):
+    """why FNAME (an ir_attachment.store_fname) is not a plain file of the filestore FS, or None: Odoo writes
+    `xx/<40 hex>` and nothing else, and a path that leaves the filestore (absolute, `..`, a symlink) is no file of it"""
+    if not STORE_FNAME.fullmatch(fname):
+        return "not an Odoo store_fname (xx/<40 hex>)"
+    root = os.path.realpath(fs)
+    path = os.path.join(root, fname)
+    if os.path.islink(os.path.dirname(path)) or os.path.islink(path):
+        return "a symlink"
+    if not os.path.realpath(path).startswith(root + os.sep):
+        return "outside the filestore"
+    return None if os.path.isfile(path) else "file missing"
+
+
 def check_files(run, s, d, src_fs, dst_fs, ex=None):
     sql = ("SELECT id, store_fname, checksum, res_model, name, res_id, res_field, "
            "md5(db_datas), write_date FROM ir_attachment WHERE (store_fname IS NOT NULL OR db_datas IS NOT NULL) "
            "AND (url IS NULL OR url NOT LIKE %s)")
     src_rows, dst_rows = q(s, sql, (ASSET_URL,)), q(d, sql, (ASSET_URL,))
-    a = {r[0]: r[1:3] for r in src_rows if r[1]}
-    b = {r[0]: r[1:3] for r in dst_rows if r[1]}
+    # asset bundles regenerate, so their rows are not diffed; their files are still resolved like any other
+    fsql = "SELECT id, store_fname, checksum FROM ir_attachment WHERE store_fname IS NOT NULL"
+    a = {r[0]: r[1:3] for r in q(s, fsql)}
+    b = {r[0]: r[1:3] for r in q(d, fsql)}
     gen = {r[0] for r in src_rows if r[4] in GENERATED_ATTACHMENTS}
 
     def sig(r):  # owner + content; generated files keep owner but may change content
@@ -1217,17 +1362,24 @@ def check_files(run, s, d, src_fs, dst_fs, ex=None):
     if reloaded:
         info.append(f"{len(reloaded)} with new content: {ex.summary(reloaded)} (ids {short(reloaded)})")
     report(run, "files", f"attachment rows, owners and content survive ({len(src_rows)} attachments, "
-           f"{len(src_rows) - len(a)} in db)", bad, info, keys)
+           f"{sum(1 for r in src_rows if not r[1])} in db)", bad, info, keys)
     for label, fs, recs in (("source", src_fs, a), ("migrated", dst_fs, b)):
-        bad = []
+        bad, unsummed = [], 0
         for aid, (fname, checksum) in sorted(recs.items()):  # every target file too, new rows included
-            p = os.path.join(fs, fname)
-            if not os.path.isfile(p):
-                bad.append(f"id={aid} {fname}: file missing")
-            elif checksum and sha1(p) != checksum:
+            err = stored_file_error(fs, fname)
+            if err:
+                bad.append(f"id={aid} {fname}: {err}")
+            elif checksum is None:
+                # a NULL checksum hashes nothing: only a row the source held the same way (a legacy row) is let by
+                if label == "migrated" and a.get(aid) != (fname, None):
+                    bad.append(f"id={aid} {fname}: no checksum, the file is unchecked")
+                else:
+                    unsummed += 1
+            elif sha1(os.path.join(os.path.realpath(fs), fname)) != checksum:
                 bad.append(f"id={aid} {fname}: sha1 mismatch")
         run.add("files", f"every {label} attachment resolves to a file with its sha1 ({len(recs)})",
-                not bad, "; ".join(bad[:10]) + (f" (+{len(bad) - 10} more)" if len(bad) > 10 else ""))
+                not bad, "; ".join(bad[:10]) + (f" (+{len(bad) - 10} more)" if len(bad) > 10 else "")
+                if bad else (f"{unsummed} legacy rows have no checksum: existence only" if unsummed else None))
 
 
 SUBSCRIPTION_COLS = {
@@ -1538,10 +1690,10 @@ def check_apikey_rows(run, s, d):
     if major >= 20:
         a = {k: (v[0], v[1] if v[1] is not None else "rpc") + v[2:] for k, v in a.items()}
     b = {r[0]: r[1:] for r in q(d, sql)} if table_exists(d, "res_users_apikeys") else {}
-    bad = sorted(k for k in a if a[k] != b.get(k))  # ids only: the row holds a key hash
+    bad = sorted({k for k in a if a[k] != b.get(k)} | (set(b) - set(a)))  # ids only: the row holds a key hash
     scope = "scope (NULL -> 'rpc' on 20)" if major >= 20 else "scope"
     run.add("apikeys", f"existing key rows keep owner, {scope}, expiry and hash ({len(a)} keys)", not bad,
-            f"{len(bad)} keys changed or missing, ids {bad[:10]}; target scopes "
+            f"{len(bad)} keys changed, missing or only on the target, ids {bad[:10]}; target scopes "
             f"{dict(sorted(collections.Counter(str(v[1]) for v in b.values()).items()))}" if bad else None)
 
 
@@ -1684,9 +1836,13 @@ def main():
           f"deleted by -u, {len(ex.dropped)} dropped xmlids" + ("" if o.analysis else ", no analysis dir")
           + f", {len(docs)} removed_data.md, {len(ex.doc_why)} source rows documented and logged deleted"
           + "".join(f"\nexplain: removed_data unusable, explains nothing: {e}" for e in ex.doc_errors))
+    sp, dp, sh, dh = load(o.src_probe), load(o.dst_probe), load(o.src_http), load(o.dst_http)
+    tables = ((sp or {}).get("tables", {}), (dp or {}).get("tables", {}))
     for fn in (check_counts, check_accounting, check_stock, check_audit, check_access, check_business):
         try:
-            if fn in (check_counts, check_audit):
+            if fn is check_counts:
+                fn(run, s, d, ex, renames[0], tables)
+            elif fn is check_audit:
                 fn(run, s, d, ex, renames[0])
             elif fn in (check_accounting, check_access):
                 fn(run, s, d, ex)
@@ -1697,7 +1853,6 @@ def main():
             d.connection.rollback()
             run.add(fn.__name__[6:], "query error", False, str(e).splitlines()[0])
     check_files(run, s, d, o.src_filestore, o.dst_filestore, ex)
-    sp, dp, sh, dh = load(o.src_probe), load(o.dst_probe), load(o.src_http), load(o.dst_http)
     check_effective_access(run, sp, dp, AccessRules(read_narrowings(o.narrowings), read_widenings(o.widenings, o.signer),
                                                     o.signer),
                            renames, ex)

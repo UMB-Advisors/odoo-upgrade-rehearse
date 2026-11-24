@@ -74,8 +74,10 @@
 # explain (the same row with its stage's deletes not logged, an owner-less row deleted outside any
 # documented predicate), tamper 15 the rows of a model only the target has (an owner-less copy of a module
 # ir.access row added), tamper 16 a copy of a row whose cascade FK points at module data, tamper 17 a forged
-# 'Migrated from v19 (<custom ACL>)' row for another group (SKIP when the source has no custom ACL): each must
-# be listed as unexplained.
+# 'Migrated from v19 (<custom ACL>)' row for another group (SKIP when the source has no custom ACL), tampers 18-20 the
+# shapes only an exact rebuild of ir_access() from the source catches (a read row and the write row under a rule's domain
+# merged into one unrestricted row; a create row from a rule no ACL grants create; a module ACL padded with a custom
+# one; each SKIPs without its source rows): each must be listed as unexplained.
 # Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
 # longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
 # anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
@@ -507,7 +509,7 @@ db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no
   return $ok
 }
 manifest_tampers() {  # tampers 10-12 and 15-17: what the id explanations cover must not hide a real loss or addition
-  local bad=0 pid aid c m f cid rid v t nid aname mmodel gid xg mid
+  local bad=0 pid aid c m f cid rid v t nid aname mmodel gid xg mid ur uu rname rmodel rgid aname2 pname pmodel pgid caname
   pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
       SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
   if [ -n "$pid" ] && [ -n "$(psql_db src -At -c "SELECT id FROM res_partner WHERE id = $pid")" ]; then
@@ -594,6 +596,61 @@ manifest_tampers() {  # tampers 10-12 and 15-17: what the id explanations cover 
       else echo "-- tamper 17: no free group or model for a forged row"; bad=$((bad + 1)); fi
     else echo "-- tamper 17: SKIP, the source has no custom ACL to forge a name from"; fi
   else echo "-- tamper 17: SKIP, ir.access is not a model the target has"; fi
+  # tampers 18-20: the shapes a name-and-parts check passes and a rebuild of ir_access() from the source does not. Each
+  # needs a custom ACL and rule on the source (the custom-ACL gate); each SKIPs without one.
+  if [ "$(psql_db mig -At -c "SELECT to_regclass('ir_access') IS NOT NULL")" = t ]; then
+    IFS=$'\t' read -r ur uu < <(psql_db mig -At -F $'\t' -c "SELECT a.id, b.id FROM ir_access a JOIN ir_access b
+        ON b.group_id = a.group_id AND b.model_id = a.model_id AND b.id <> a.id
+        WHERE a.name LIKE 'Migrated from v19 (%' AND b.name LIKE 'Migrated from v19 (%' AND a.domain IS NULL AND a.operation = 'r'
+        AND b.domain IS NOT NULL AND b.operation = 'u' ORDER BY a.id LIMIT 1")
+    if [ -n "$ur" ]; then
+      echo "-- tamper 18: merge migrated ir.access $uu (write under a rule's domain) into $ur as one unrestricted 'ru' row, in a scratch copy"
+      db_tamper unrestricted-over-a-rule "counts: rows per model" "ir.access:$ur" "UPDATE ir_access SET operation = 'ru' WHERE id = $ur;
+          DELETE FROM ir_access WHERE id = $uu" || bad=$((bad + 1))
+    else echo "-- tamper 18: SKIP, no migrated read row beside a migrated write row under a domain"; fi
+    IFS=$'\t' read -r rname rmodel rgid rid aname2 < <(psql_db src -At -F $'\t' -c "SELECT r.name, m.model, g.group_id, r.id,
+        (SELECT a.name FROM ir_model_access a WHERE a.model_id = r.model_id AND a.active AND a.name NOT LIKE '%,%' AND a.name NOT LIKE '%''%'
+           AND a.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access' AND res_id IS NOT NULL
+                            AND module NOT IN ('__export__', '__custom__', 'studio_customization')) ORDER BY a.id LIMIT 1)
+        FROM ir_rule r JOIN ir_model m ON m.id = r.model_id JOIN rule_group_rel g ON g.rule_group_id = r.id
+        WHERE r.active AND r.perm_create AND r.domain_force IS NOT NULL AND r.name NOT LIKE '%,%' AND r.name NOT LIKE '%''%'
+        AND r.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.rule'
+            AND res_id IS NOT NULL AND module NOT IN ('__export__', '__custom__', 'studio_customization'))
+        AND NOT EXISTS (SELECT 1 FROM ir_model_access a WHERE a.model_id = r.model_id AND a.active AND a.perm_create
+                        AND (a.group_id IS NULL OR a.group_id = g.group_id))
+        ORDER BY r.id LIMIT 1")
+    nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM ir_access")
+    mid=$(psql_db mig -At -c "SELECT id FROM ir_model WHERE model = '${rmodel:-none}'")
+    if [ -n "$rname" ] && [ -n "$aname2" ] && [ -n "$mid" ]; then
+      echo "-- tamper 19: add ir.access $nid, a create row from rule '$rname', which no ACL grants create to (ir_access() makes none), in a scratch copy"
+      db_tamper rule-only-operation "counts: rows per model" "ir.access:$nid" "INSERT INTO ir_access (id, model_id, group_id, create_uid, write_uid,
+          name, operation, domain, active, create_date, write_date) VALUES ($nid, $mid, $rgid, 1, 1, 'Migrated from v19 ($rname, $aname2)', 'c',
+          (SELECT domain_force FROM ir_rule WHERE id = $rid), true, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')" || bad=$((bad + 1))
+    else echo "-- tamper 19: SKIP, no custom create rule for a group that no ACL on its model grants create"; fi
+    IFS=$'\t' read -r pname pmodel pgid caname < <(psql_db src -At -F $'\t' -c "SELECT p.name, m.model, p.group_id,
+        (SELECT c.name FROM ir_model_access c WHERE c.model_id = p.model_id AND c.active AND c.name NOT LIKE '%,%' AND c.name NOT LIKE '%''%'
+           AND c.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access' AND res_id IS NOT NULL
+                            AND module NOT IN ('__export__', '__custom__', 'studio_customization')) ORDER BY c.id LIMIT 1)
+        FROM ir_model_access p JOIN ir_model m ON m.id = p.model_id
+        WHERE p.active AND p.perm_read AND p.group_id IS NOT NULL AND p.name NOT LIKE '%,%' AND p.name NOT LIKE '%''%'
+        AND p.id IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access' AND res_id IS NOT NULL
+                     AND module NOT IN ('__export__', '__custom__', 'studio_customization'))
+        AND p.group_id NOT IN (SELECT c.group_id FROM ir_model_access c WHERE c.model_id = p.model_id AND c.group_id IS NOT NULL
+                               AND c.id NOT IN (SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access' AND res_id IS NOT NULL
+                                                AND module NOT IN ('__export__', '__custom__', 'studio_customization')))
+        AND EXISTS (SELECT 1 FROM ir_model_access c WHERE c.model_id = p.model_id AND c.active AND c.id NOT IN (
+              SELECT res_id FROM ir_model_data WHERE model = 'ir.model.access' AND res_id IS NOT NULL
+              AND module NOT IN ('__export__', '__custom__', 'studio_customization')))
+        ORDER BY p.id LIMIT 1")
+    nid=$(psql_db mig -At -c "SELECT max(id) + 2 FROM ir_access")
+    mid=$(psql_db mig -At -c "SELECT id FROM ir_model WHERE model = '${pmodel:-none}'")
+    if [ -n "$pname" ] && [ -n "$caname" ] && [ -n "$mid" ]; then
+      echo "-- tamper 20: add ir.access $nid 'Migrated from v19 ($pname, $caname)': module ACL $pname padded with the custom ACL $caname, in a scratch copy"
+      db_tamper padded-module-acl "counts: rows per model" "ir.access:$nid" "INSERT INTO ir_access (id, model_id, group_id, create_uid, write_uid,
+          name, operation, domain, active, create_date, write_date) VALUES ($nid, $mid, $pgid, 1, 1, 'Migrated from v19 ($pname, $caname)', 'r', NULL,
+          true, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')" || bad=$((bad + 1))
+    else echo "-- tamper 20: SKIP, no module ACL beside a custom ACL on one model"; fi
+  fi
   echo "manifest tampers not FAILing as required: $bad"
   return $bad
 }
