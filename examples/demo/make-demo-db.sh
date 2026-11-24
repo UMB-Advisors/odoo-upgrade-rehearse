@@ -6,7 +6,9 @@
 # IMAGE defaults to odoo:19.0-20260723, MODULES to contacts,mail,account,sale_management,stock,website.
 # Installs MODULES with Odoo's demo data, then seed_demo.py adds a few records that no module owns (a
 # partner with an attachment, a product with a cost, a posted invoice), so the cannot-pass proof has
-# targets that are not module data. Everything runs on an --internal docker network (no egress).
+# targets that are not module data. Everything runs on an --internal docker network with no host address on
+# the bridge (inhibit_ipv4: no egress, and host services on the gateway stay out of reach). Demo data only;
+# no egress guard runs here (the rehearsal runs its own before any boot).
 # DEMO=0 installs without Odoo's demo data (the seed still runs): closer to a production database, which
 # loads no demo data, so the upgrade does not reconcile 19.0 demo records against 20.0 demo files.
 # Writes OUTDIR/demo.dump and OUTDIR/demo-filestore.tar.gz. Containers are named ${PREFIX:-rehearse}-demo-*.
@@ -19,7 +21,7 @@ p=${PREFIX:-rehearse}-demo memory=${MEMORY:-6g}
 mkdir -p "$outdir" && outdir=$(cd "$outdir" && pwd) || exit 1
 data=$(mktemp -d) || exit 1
 cleanup() { docker rm -fv "$p-db" "$p-odoo" >/dev/null 2>&1; docker network rm "$p-net" >/dev/null 2>&1; rm -rf "$data"; }
-docker network create --internal "$p-net" >/dev/null || { echo "network $p-net exists (another build running?)"; exit 1; }
+docker network create --internal -o com.docker.network.bridge.inhibit_ipv4=true "$p-net" >/dev/null || { echo "network $p-net exists (another build running?)"; exit 1; }
 trap cleanup EXIT
 docker run -d --name "$p-db" --network "$p-net" --memory "$memory" -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo \
   -e POSTGRES_DB=postgres postgres:16 >/dev/null || exit 1

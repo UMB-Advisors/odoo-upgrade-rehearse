@@ -11,14 +11,24 @@ containers on an internal Docker network. It never connects to the database the 
 
 One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.md`.
 
-1. **Isolation.** The run creates a Docker network with `--internal` and no host address on the bridge.
-   An egress guard (`tools/egress_guard.py`) then checks that external TCP, external DNS and the host's
-   own ports are all unreachable from that network. If any probe answers, the run stops before Odoo boots.
+1. **Isolation.** The run creates a Docker network with `--internal` and no host address on the bridge
+   (`inhibit_ipv4`). An egress guard (`tools/egress_guard.py`) then runs a fixed probe set from that network:
+   TCP to two external addresses (1.1.1.1:443, 8.8.8.8:53), one external name lookup, and 11 common TCP
+   ports (SSH, mail, DNS, HTTP(S), Docker, PostgreSQL, Odoo, a local model server) on at most two host
+   addresses on the bridge. If any probe answers, the run stops before Odoo boots. It is a probe set, not a
+   scan of every port: the isolation itself comes from the network options.
 2. **Neutralization, checked.** `sql/neutralize-copy.sql` turns off what reaches the outside world:
-   crons, mail servers, fetchmail, automations, queue jobs, payment providers, IAP accounts, OAuth and
-   refresh tokens, credential-looking `ir.config_parameter` values, `*_url` parameters and password hashes.
-   It also gives the copy a new `database.uuid`. `sql/neutralize-check.sql` then fails closed on anything
-   left over.
+   crons, mail servers (and their user and password), fetchmail, automations, queued jobs, payment providers
+   (and their key, secret, token and webhook columns), IAP accounts, credential-looking
+   `ir.config_parameter` values, `*_url` parameters other than `report.url`, and password hashes. Token
+   columns on records are nulled only for these: the Gmail and Outlook mail-server tokens, the Google and
+   Microsoft calendar tokens, and any column ending in `refresh_token`. It also gives the copy a new
+   `database.uuid`. `sql/neutralize-check.sql` then fails closed on anything left over.
+   - **Left as they are:** `report.url` (the report renderer's own address), `smtp_host` (the server is
+     off and has no credentials), outgoing `sms.sms` rows, portal `access_token` share links, and any other
+     integration's access-token or API-key column. Nothing on the isolated network can reach those
+     endpoints, but a copy you later move to a connected host still holds them: add your integrations to
+     the gate's `neutralize_sql`.
    - This happens before the first boot and after the upgrade, because `-u` re-activates crons. It also
      happens on every scratch clone.
    - Your gate file can add its own SQL for your own integrations. That check must `RAISE` on the raw
@@ -44,13 +54,17 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
 5. **Differences must be explained mechanically.** A gone or new id passes only if the upgrade log shows
    `-u` deleting or creating module data, or if an OpenUpgrade `removed_data.md` documents the deletion and
    that module's migration stage logged it. Anything else FAILs, and rows without an owner always FAIL.
-   Each explained difference is listed on an INFO line.
+   Each explained difference is listed on an INFO line. Two exceptions, both from
+   `tools/model_renames.tsv`, are reported as INFO without a row comparison: a model the target removes
+   outright, and a model merged into a successor that already had rows (see "What it does not prove").
 6. **Access changes need a person.** A cell that **loses** access needs a row in your narrowings TSV.
    A cell that **gains** access needs a row in your widenings TSV, *signed* by the one name your gate file
    trusts (`decided-by: NAME YYYY-MM-DD`). An unsigned row excuses nothing.
 7. **`--cannot-pass-proof`: the verifier is shown able to FAIL.** The tool tampers with one thing at a
-   time, each in a scratch copy of the migrated database. Each tamper must FAIL its own check line, a line
-   that PASSes untampered. The tampers are:
+   time. Each tamper must FAIL its own check line, a line that PASSes untampered. Tampers 1 (file), 2 (stock
+   quantity) and 9 (subscription date) change the migrated database or its filestore in place and revert
+   it; the others run in a scratch copy. The proof is judged only when the untampered parity PASSes;
+   otherwise the report says "not judged". The tampers are:
    - a missing file
    - a changed stock quantity
    - a deleted posted journal item
@@ -64,9 +78,12 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    - a changed kept company-dependent value
    - two removed_data.md tampers
 
-   After the last tamper, the untampered verifier must PASS again.
+   After the last tamper, the untampered verifier must PASS again. That also shows the in-place tampers
+   were reverted.
 
-A run that boots a source image other than a dated build, or other than your gate file's `pin=`, is
+A run that boots a source image other than a dated build, or other than your gate file's `pin=` (with its
+registry host, and its `@sha256:` digest if the pin carries one; pull a digest-pinned source image before
+the run, since the digest is read from the local image), is
 reported as **CONTROL, NOT A GATE**. So is a run whose gate check SQL cannot fail. It still gives a
 verdict, but that verdict does not prove the build your production runs.
 
@@ -83,6 +100,13 @@ verdict, but that verdict does not prove the build your production runs.
 - **Known limitation:** the company-dependent check reads values per record, and does not yet consult the
   id explanations. A record the upgrade deletes on purpose therefore shows up there as "missing", even
   when the counts line explains it.
+- **Known limitation: removed and merged models.** `tools/model_renames.tsv` lists 19.0 models that 20.0
+  removes (`-`: `account.group`, `product.template.attribute.exclusion`, `stock.scrap`) and models merged
+  into a successor (`res.bank` into `res.partner.bank`). A removed model's rows, and a merged model's rows
+  when the successor already had rows, are reported on an INFO line with their count and are not compared.
+  For `res.bank` the merge copies each bank's name, BIC and address onto the accounts that pointed to it,
+  and creates no rows. So parity does not prove those rows survived in their new form; check them yourself
+  (for example in a gate hook) if you have them.
 
 ## Quick start
 
@@ -152,7 +176,7 @@ checkout with the modules `contacts,mail,account,sale_management,stock,website`.
 
 | Database | Parity | Cannot-pass proof | Why |
 |---|---|---|---|
-| `DEMO=0` + seed, `examples/demo/gate.conf` | **PASS**: 30 pass, 0 fail, 4 skip | **held**: 12 tampers each FAIL their own line, then the restored copy PASSes again; tampers 8 and 9 SKIP (no restricted page, no subscriptions) | 5 access narrowings that 20.0's rules make are documented in `examples/demo/narrowings.tsv`, each citing the 20.0 file that removes the access |
+| `DEMO=0` + seed, `examples/demo/gate.conf` | **PASS**: 30 pass, 0 fail, 4 skip | **held**: each tamper that ran FAILed its own check line, then the restored copy PASSed again; tampers 8 and 9 SKIP (no restricted page, no subscriptions) | 5 access narrowings that 20.0's rules make are documented in `examples/demo/narrowings.tsv`, each citing the 20.0 file that removes the access |
 | `DEMO=0` + seed, no gate file | FAIL: 29 pass, 1 fail | not judged (needs a PASS baseline) | the same 5 narrowings, undocumented |
 | with Odoo demo data | FAIL: 23 pass, 7 fail | not judged | see below |
 

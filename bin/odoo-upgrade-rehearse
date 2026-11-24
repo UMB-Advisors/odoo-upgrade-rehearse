@@ -39,7 +39,9 @@
 # (their sha256 are in the log and report), so a hook must be self-contained (no sourcing of files beside
 # it) and must return from hook(), never exit. Keys (all optional):
 #   pin=IMAGE                  the source build your production runs (e.g. odoo:19.0-20260723); a run whose
-#                              source image is another build is a control
+#                              source image is another build is a control. A registry host other than
+#                              Docker Hub is part of the reference; a pin with @sha256:DIGEST also needs the
+#                              local source image to be that digest (docker image inspect: Id or RepoDigests)
 #   neutralize_sql=FILE        run after sql/neutralize-copy.sql at EVERY neutralization (src, mig, scratches)
 #   neutralize_check_sql=FILE  run after sql/neutralize-check.sql each time; must RAISE EXCEPTION on a leftover.
 #                              It must also RAISE (SQLSTATE P0001) on the raw restored copy, checked first; any
@@ -145,22 +147,28 @@ control=()  # why this run is not a gate
 image=${image:-odoo:$to}
 if [ "$from" = "$to" ]; then srcimage=${srcimage:-$image}; else srcimage=${srcimage:-odoo:$from}
   [ -z "$addons" ] || [ -n "$srcaddons" ] || { echo "--src-addons is required with --addons when --from differs from --to"; exit 2; }; fi
-# canon IMAGE -> the Docker Hub spelling of the reference: no registry host[:port], no library/, no @digest, implicit
-# :latest. The pin comparison and the dpkg check judge this form; docker itself still runs the original.
-# A leading component with a "." or ":" (or "localhost") is a registry host, whatever the registry.
+# canon IMAGE -> the reference without @digest, with implicit :latest, and with Docker Hub's own spellings
+# (docker.io/, index.docker.io/, registry-1.docker.io/, library/) dropped. Any other registry host stays, so
+# other.registry/odoo:19.0-20260723 is neither the pin odoo:19.0-20260723 nor a dated official build.
+# The pin comparison and the dpkg check judge this form; a pin's @digest is compared separately, by docker.
 canon() {
   local r=${1%%@*}
   if [[ $r == */* ]]; then
     local first=${r%%/*}
-    if [[ $first == *[.:]* || $first == localhost ]]; then r=${r#*/}; fi
+    case $first in docker.io|index.docker.io|registry-1.docker.io) r=${r#*/} ;; esac
   fi
   r=${r#library/}
-  [[ $r == *:* ]] || r=$r:latest
+  [[ ${r##*/} == *:* ]] || r=$r:latest
   echo "$r"
 }
 dated='^odoo:[0-9]+\.[0-9]+-[0-9]{8}$'
 if [ -n "$g_pin" ]; then
   [ "$(canon "$srcimage")" = "$(canon "$g_pin")" ] || control+=("source image $srcimage is not the gate pin $g_pin")
+  if [[ $g_pin == *@sha256:* ]]; then  # the local image must be that digest (its id or one of its repo digests)
+    pd=${g_pin##*@}
+    ids=" $(docker image inspect --format '{{.Id}} {{range .RepoDigests}}{{.}} {{end}}' "$srcimage" 2>/dev/null) "
+    [[ $ids == *" $pd "* || $ids == *"@$pd "* ]] || control+=("source image $srcimage is not the gate pin's digest $pd")
+  fi
 elif ! [[ $(canon "$srcimage") =~ $dated || $srcimage == *@sha256:* ]]; then
   control+=("source image $srcimage is a floating tag, not a dated build or digest")
 fi
@@ -207,7 +215,7 @@ gate_pin_files() {  # private, hashed copies of every file the gate names; the r
 }
 if [ -n "$gatefile" ]; then gate_pin_files || { echo "ABORT: cannot copy the gate file's files"; exit 1; }; fi
 for img in "$image" "$srcimage"; do  # a dated tag must hold the build it names
-  c=$(canon "$img")
+  c=$(canon "$img"); c=${c##*/}  # a mirror's dated tag is checked too
   if [[ $c =~ $dated ]]; then
     want=${c#odoo:}; want=${want/-/.}
     got=$(docker run --rm --name "$p-dpkg" --memory "$memory" --network none --entrypoint dpkg-query "$img" -W -f '${Version}' odoo 2>/dev/null)
@@ -592,21 +600,22 @@ probe_tampers() {  # tampers 4-8; returns the number that did not FAIL as requir
   echo "probe tampers not FAILing as required: $bad"
   return $bad
 }
-cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must FAIL the verifier
+cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must FAIL its own check line
+  # tampers 1, 2 and 9 change mig in place and revert it (the verifier reads mig's filestore); the others use scratch copies
   local ok=0 ran=0 aid fname mid lid sid
   read -r aid fname < <(psql_db mig -At -F' ' -c "SELECT id, store_fname FROM ir_attachment
       WHERE store_fname IS NOT NULL AND (url IS NULL OR url NOT LIKE '/web/assets/%') ORDER BY id LIMIT 1")
   if [ -n "$aid" ]; then
     echo "-- tamper 1: mv filestore/mig/$fname aside (attachment id=$aid)"; ran=$((ran + 1))
     mv "$work/data/filestore/mig/$fname" "$work/data/filestore/mig/$fname.rehearsebak"
-    proof_run dropped-attachment || ok=1
+    proof_run dropped-attachment mig "files: every migrated attachment resolves to a file with its sha1" || ok=1
     mv "$work/data/filestore/mig/$fname.rehearsebak" "$work/data/filestore/mig/$fname"
   else echo "-- tamper 1: SKIP, no stored attachment in copy"; fi
   mid=$(psql_db mig -At -c "SELECT min(id) FROM stock_move" 2>/dev/null)
   if [ -n "$mid" ]; then
     echo "-- tamper 2: UPDATE stock_move SET quantity = quantity + 1 WHERE id = $mid"; ran=$((ran + 1))
     psql_db mig -c "UPDATE stock_move SET quantity = quantity + 1 WHERE id = $mid"
-    proof_run altered-move-qty || ok=1
+    proof_run altered-move-qty mig "stock: stock.move qty/quantity/uom/state per record" || ok=1
     psql_db mig -c "UPDATE stock_move SET quantity = quantity - 1 WHERE id = $mid"
   else echo "-- tamper 2: SKIP, no stock_move in copy"; fi
   # tamper 3 runs in a scratch copy of mig, dropped afterwards: one posted, unreconciled line
@@ -624,7 +633,7 @@ cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must F
   if [ -n "$sid" ]; then
     echo "-- tamper 9: UPDATE sale_subscription SET recurring_next_date = +1 day WHERE id = $sid"; ran=$((ran + 1))
     psql_db mig -c "UPDATE sale_subscription SET recurring_next_date = recurring_next_date + 1 WHERE id = $sid"
-    proof_run shifted-next-invoice || ok=1
+    proof_run shifted-next-invoice mig "business: sale_subscription rows unchanged" || ok=1
     psql_db mig -c "UPDATE sale_subscription SET recurring_next_date = recurring_next_date - 1 WHERE id = $sid"
   else echo "-- tamper 9: SKIP, no subscription with a next invoice date in copy"; fi
   [ $ran -gt 0 ] || { echo "cannot-pass: no tamper target in this copy"; ok=1; }
@@ -634,6 +643,11 @@ cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must F
   echo "-- restored; verifier must PASS again"; verify restored > "$out/proof-restored.txt" 2>&1 || ok=1
   tail -1 "$out/proof-restored.txt"
   return $ok
+}
+
+proof_verdict() {  # the report's cannot-pass line: a proof against a baseline that did not PASS proves nothing
+  if [ "${vrc:-1}" != 0 ]; then echo "not judged (the untampered parity did not PASS)"; return; fi
+  awk -F'\t' '$1=="cannot-pass-proof"{print ($3==0?"held":"DID NOT HOLD")}' "$out/timings.tsv"
 }
 
 verdict=0
@@ -694,7 +708,7 @@ chmod -R go-rwx "$out"  # probe JSON is written by container processes with thei
   else echo "- upgrade exit $urc, parity n/a: upgrade did not complete (raw: $(tail -1 "$out/parity.txt"))"; fi
   echo "- images: target $image $(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || echo unresolved); source $srcimage $(docker image inspect --format '{{.Id}}' "$srcimage" 2>/dev/null || echo unresolved)"
   echo "- recipe: install ${install:-none}; hook $([ -n "$g_hook" ] && awk -F'\t' '/^hook-gate\t/{print "rc " $3}' "$out/timings.tsv" | grep . || echo none)"
-  if [ "$proof" = 1 ]; then echo "- cannot-pass proof: $(awk -F'\t' '$1=="cannot-pass-proof"{print ($3==0?"held":"DID NOT HOLD")}' "$out/timings.tsv")"; fi
+  if [ "$proof" = 1 ]; then echo "- cannot-pass proof: $(proof_verdict)"; fi
   if [ ${#control[@]} = 0 ]; then echo "- verdict $([ $verdict = 0 ] && echo PASS || echo FAIL), total ${total}s"
   else echo "- verdict $([ $verdict = 0 ] && echo PASS || echo FAIL) (control, not a gate: ${control[*]}), total ${total}s"; fi; echo
   echo "| stage | seconds | rc |"; echo "|---|---|---|"

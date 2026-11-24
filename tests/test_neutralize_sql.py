@@ -3,7 +3,9 @@
 - res_users.password is scrubbed, and the check FAILs a copy that still holds one;
 - every key that matches the credential regex is replaced, url parameters move to .invalid, crons and
   mail servers go off, and database.uuid changes;
-- the check RAISEs on the raw copy (it can fail) and passes after neutralization.
+- the check RAISEs on the raw copy (it can fail) and passes after neutralization;
+- each optional table (payment_provider, fetchmail_server, iap_account, base_automation, queue_job) and each
+  outbound token column is caught raw by the check and neutralized by the copy script.
 Needs REHEARSE_TEST_PG (a throwaway PostgreSQL whose user may CREATE DATABASE); skipped otherwise."""
 import os
 import unittest
@@ -89,6 +91,68 @@ class TestNeutralizeSql(unittest.TestCase):
         self.cr.execute("INSERT INTO ir_config_parameter (key, value) VALUES ('acme_sync.client_secret', '5')")
         with self.assertRaisesRegex(self.pg.Error, "credential parameters not replaced: 1"):
             self.cr.execute(sql("neutralize-check.sql"))
+
+OPTIONAL = """
+CREATE TABLE payment_provider (id serial PRIMARY KEY, state text, stripe_secret_key text, stripe_webhook_secret text,
+                               allow_tokenization bool);
+CREATE TABLE fetchmail_server (id serial PRIMARY KEY, active bool, password text);
+CREATE TABLE iap_account (id serial PRIMARY KEY, account_token text);
+CREATE TABLE base_automation (id serial PRIMARY KEY, active bool);
+CREATE TABLE queue_job (id serial PRIMARY KEY, state text);
+CREATE TABLE res_users_settings (id serial PRIMARY KEY, google_calendar_rtoken text, microsoft_calendar_sync_token text);
+CREATE TABLE acme_link (id serial PRIMARY KEY, acme_refresh_token text);
+ALTER TABLE ir_mail_server ADD COLUMN google_gmail_refresh_token text, ADD COLUMN microsoft_outlook_access_token text;
+INSERT INTO payment_provider (state, stripe_secret_key, stripe_webhook_secret, allow_tokenization)
+     VALUES ('enabled', 'sk', 'wh', true), ('disabled', 'sk2', NULL, true);
+INSERT INTO fetchmail_server (active, password) VALUES (true, 'pw'), (false, 'pw2');
+INSERT INTO iap_account (account_token) VALUES ('t');
+INSERT INTO base_automation (active) VALUES (true);
+INSERT INTO queue_job (state) VALUES ('pending'), ('done');
+INSERT INTO res_users_settings (google_calendar_rtoken, microsoft_calendar_sync_token) VALUES ('g', 'm');
+INSERT INTO acme_link (acme_refresh_token) VALUES ('r');
+UPDATE ir_mail_server SET google_gmail_refresh_token = 'g', microsoft_outlook_access_token = 'o';
+"""
+OPTIONAL_FAILS = ("fetchmail servers active or with password: 2", "active automations: 1", "iap accounts: 1",
+                  "live payment providers: 1", "payment providers holding keys: 2", "queued jobs: 1",
+                  "ir_mail_server.google_gmail_refresh_token set: 1",
+                  "ir_mail_server.microsoft_outlook_access_token set: 1",
+                  "res_users_settings.google_calendar_rtoken set: 1",
+                  "res_users_settings.microsoft_calendar_sync_token set: 1", "acme_link.acme_refresh_token set: 1")
+
+
+@unittest.skipUnless(DSN, "REHEARSE_TEST_PG not set (needs a throwaway PostgreSQL)")
+class TestNeutralizeSqlOptional(TestNeutralizeSql):
+    """The optional branches: each one RAISEs raw, and the copy script neutralizes it."""
+
+    def setUp(self):
+        super().setUp()
+        self.cr.execute(OPTIONAL)
+
+    def one(self, query):
+        self.cr.execute(query)
+        return self.cr.fetchone()
+
+    def test_each_optional_branch_raises_on_the_raw_copy(self):
+        with self.assertRaises(self.pg.Error) as e:
+            self.cr.execute(sql("neutralize-check.sql"))
+        for item in OPTIONAL_FAILS:
+            self.assertIn(item, str(e.exception))
+
+    def test_each_optional_branch_is_neutralized(self):
+        self.cr.execute(sql("neutralize-copy.sql"))
+        self.cr.execute(sql("neutralize-check.sql"))
+        self.assertEqual(self.one("SELECT count(*) FILTER (WHERE state <> 'disabled'), count(stripe_secret_key), "
+                                  "count(stripe_webhook_secret), bool_and(allow_tokenization) FROM payment_provider"),
+                         (0, 0, 0, True))
+        self.assertEqual(self.one("SELECT count(*) FILTER (WHERE active), count(password) FROM fetchmail_server"), (0, 0))
+        self.assertEqual(self.one("SELECT count(*) FROM iap_account"), (0,))
+        self.assertEqual(self.one("SELECT count(*) FROM base_automation WHERE active"), (0,))
+        self.assertEqual(self.one("SELECT string_agg(state, ',' ORDER BY id) FROM queue_job"), ("cancelled,done",))
+        self.assertEqual(self.one("SELECT count(google_calendar_rtoken), count(microsoft_calendar_sync_token), "
+                                  "(SELECT count(acme_refresh_token) FROM acme_link) FROM res_users_settings"), (0, 0, 0))
+        self.assertEqual(self.one("SELECT count(google_gmail_refresh_token), count(microsoft_outlook_access_token) "
+                                  "FROM ir_mail_server"), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

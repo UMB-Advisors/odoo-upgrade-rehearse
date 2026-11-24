@@ -128,6 +128,26 @@ class TestGateFile(Case):
             _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=SRC), src=img)
             self.assertIn(f"CONTROL, NOT A GATE: source image {img} is not the gate pin {SRC}", recipe, img)
 
+    def test_a_registry_host_is_part_of_the_reference(self):
+        for img in ("other.registry/" + SRC, "localhost:5000/" + SRC):
+            _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=SRC), src=img)
+            self.assertIn("is not the gate pin", recipe, img)
+            _, recipe, _ = self.rehearse(src=img)
+            self.assertIn("CONTROL, NOT A GATE: source image", recipe, img)
+        _, recipe, _ = self.rehearse("--gate-file", self.gate(pin="other.registry/" + SRC), src="other.registry/" + SRC)
+        self.assertNotIn("CONTROL", recipe)
+
+    def test_a_pinned_digest_must_be_the_local_image(self):
+        pin = SRC + "@sha256:" + "b" * 64
+        for inspect, control in (("sha256:" + "c" * 64 + " odoo@sha256:" + "b" * 64, False),
+                                 ("sha256:" + "b" * 64, False),
+                                 ("sha256:" + "c" * 64 + " odoo@sha256:" + "d" * 64, True), ("", True)):
+            with open(os.path.join(self.t, "bin", "docker"), "w") as f:
+                f.write("#!/usr/bin/env bash\necho \"$*\" >> \"$STUB_LOG\"\n"
+                        f"[ \"$1 $2\" = \"image inspect\" ] && [ -n \"{inspect}\" ] && {{ echo \"{inspect} \"; exit 0; }}\nexit 1\n")
+            _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=pin))
+            self.assertEqual("is not the gate pin's digest" in recipe, control, (inspect, recipe))
+
     def assert_refused(self, gate_path, why):
         p, _, _ = self.rehearse("--gate-file", gate_path)
         self.assertEqual(p.returncode, 2, (why, p.stdout))
@@ -412,6 +432,32 @@ class TestWebsiteAbsent(unittest.TestCase):
 
     def test_tamper_7_skips_only_without_website(self):
         self.assertIn("tamper 7: SKIP, website not installed on the source", text_of(REHEARSE))
+
+
+class TestCannotPassProof(unittest.TestCase):
+    """Each tamper must FAIL its own check line, and a proof against a FAIL baseline is not judged."""
+
+    def test_every_tamper_names_its_own_check_line(self):
+        calls = re.findall(r"^\s*proof_run (.*?) \|\| ok=1$", function("cannot_pass"), re.M)
+        self.assertEqual(len(calls), 4, calls)
+        for args in calls:
+            self.assertRegex(args, r'^\S+ \S+ "[a-z-]+: [^"]+"$', args)
+
+    def verdict(self, vrc, rc):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        with open(os.path.join(t, "timings.tsv"), "w") as f:
+            f.write(f"verify\t1\t{vrc}\ncannot-pass-proof\t1\t{rc}\n")
+        script = f"out={t}{'' if vrc is None else f' vrc={vrc}'}\n{function('proof_verdict')}proof_verdict\n"
+        return subprocess.run(["bash", "-c", script], capture_output=True, stdin=subprocess.DEVNULL, text=True).stdout.strip()
+
+    def test_a_proof_on_a_failing_baseline_is_not_judged(self):
+        for vrc in (1, None):
+            self.assertTrue(self.verdict(vrc, 0).startswith("not judged"), vrc)
+
+    def test_a_proof_on_a_passing_baseline_is_held_or_not(self):
+        self.assertEqual(self.verdict(0, 0), "held")
+        self.assertEqual(self.verdict(0, 1), "DID NOT HOLD")
 
 
 class TestVerifierCli(unittest.TestCase):

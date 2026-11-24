@@ -24,6 +24,10 @@ BEGIN
     EXECUTE 'SELECT count(*) FROM base_automation WHERE active' INTO n;
     IF n > 0 THEN bad := bad || format('active automations: %s', n); END IF;
   END IF;
+  IF to_regclass('queue_job') IS NOT NULL THEN
+    EXECUTE $q$SELECT count(*) FROM queue_job WHERE state IN ('pending', 'enqueued', 'started', 'wait_dependencies')$q$ INTO n;
+    IF n > 0 THEN bad := bad || format('queued jobs: %s', n); END IF;
+  END IF;
   IF to_regclass('iap_account') IS NOT NULL THEN
     EXECUTE 'SELECT count(*) FROM iap_account' INTO n;
     IF n > 0 THEN bad := bad || format('iap accounts: %s', n); END IF;
