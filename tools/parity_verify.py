@@ -179,9 +179,9 @@ LOG_TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 LOG_UNLINK = re.compile(r"odoo\.models\.unlink: User #\d+ deleted (\S+) records with IDs: \[([\d, ]*)\]")
 LOG_XMLID = re.compile(r"odoo\.addons\.base\.models\.ir_model: Deleting (\d+)@(\S+) \((\S+)\)")
 # OpenUpgrade's logged_query of a delete by id (merge_records, delete_records_safely_by_xml_id, scripts), matched
-# against the whole logged statement (header line plus continuation lines, whitespace collapsed): nothing may follow
-# the id list, so a wider statement is a predicate
-SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)\s*;?$')
+# against the whole logged statement (header line plus continuation lines, whitespace collapsed): only a RETURNING
+# clause may follow the id list (it deletes nothing more), so a wider statement is a predicate
+SQL_IDDEL = re.compile(r'DELETE FROM "?(\w+)"? WHERE "?id"? IN \(([\d, ]+)\)(?: RETURNING [\w", ]+)?\s*;?$')
 LOG_DEL = re.compile(r"^(\S+)\s*/\s*(\S+)\s*/\s*(\S+) \([^)]*\)\s*:\s*DEL\b")
 # children that point at their owner by (model column, id column) instead of a foreign key
 # any other OpenUpgrade logged DELETE (a predicate, not ids): named in FAIL lines; an explanation only for
@@ -775,12 +775,23 @@ def check_counts(run, s, d, ex=None, renames=None):
             continue
         n = q(s, f'SELECT count(*) FROM "{table}"')[0][0]
         if not n:  # empty on the source: every target row is new and must be explained like any other new id
-            if (not table_exists(d, table) or is_view(d, table) or "id" not in columns(s, table)
-                    or "id" not in columns(d, table)):
+            if any(succ == model and pred not in COUNT_EXCLUDE and table_exists(s, pred.replace(".", "_"))
+                   and not table_exists(d, pred.replace(".", "_"))
+                   and q(s, f'SELECT count(*) FROM "{pred.replace(".", "_")}"')[0][0]
+                   for pred, succ in renames.items()):
+                continue  # a renamed model with rows was compared against this table: its line has these ids
+            tmodel, ttable = model, table
+            if not table_exists(d, table):  # renamed: its successor's rows, unless the successor has its own line
+                succ = renames.get(model)
+                if not succ or succ == "-" or table_exists(s, succ.replace(".", "_")):
+                    continue
+                tmodel, ttable = succ, succ.replace(".", "_")
+            if (not table_exists(d, ttable) or is_view(d, ttable) or "id" not in columns(s, table)
+                    or "id" not in columns(d, ttable)):
                 continue
-            dids = {r[0] for r in q(d, f'SELECT id FROM "{table}"')}
+            dids = {r[0] for r in q(d, f'SELECT id FROM "{ttable}"')}
             if dids:
-                b, i, k = id_diff(ex, model, model, set(), dids)
+                b, i, k = id_diff(ex, model, tmodel, set(), dids)
                 if b:
                     bad.append(f"{model}: 0 -> {len(dids)}: {b}")
                 if i:

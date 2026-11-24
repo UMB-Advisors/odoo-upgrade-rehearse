@@ -100,11 +100,13 @@ class TestNeutralizeSql(unittest.TestCase):
     def test_a_url_parameter_passes_only_with_a_invalid_host(self):
         self.cr.execute(sql("neutralize-copy.sql"))
         put = "UPDATE ir_config_parameter SET value = %s WHERE key = 'acme_sync.endpoint_url'"
-        for value in ("https://api.example/.invalid/", "https://x.invalid@api.example/", "https://h.invalid.example/"):
+        # userinfo is refused: a credential in it would survive, and a backslash in it hides the real host
+        for value in ("https://api.example/.invalid/", "https://x.invalid@api.example/", "https://h.invalid.example/",
+                      "https://u:p@h.invalid:8443/x?y", "https://api.example\\@h.invalid/"):
             self.cr.execute(put, [value])
             with self.assertRaisesRegex(self.pg.Error, "url parameters not on .invalid: 1", msg=value):
                 self.cr.execute(sql("neutralize-check.sql"))
-        for value in ("http://h.invalid", "https://u:p@h.invalid:8443/x?y", "HTTP://H.INVALID/"):
+        for value in ("http://h.invalid", "https://h.invalid:8443/x?y", "HTTP://H.INVALID/"):
             self.cr.execute(put, [value])
             self.cr.execute(sql("neutralize-check.sql"))
 

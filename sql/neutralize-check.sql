@@ -64,9 +64,10 @@ BEGIN
   SELECT count(*) INTO n FROM res_users WHERE password IS NOT NULL;
   IF n > 0 THEN bad := bad || format('res_users.password set: %s', n); END IF;
   SELECT count(*) INTO n FROM ir_config_parameter
-   -- the URL's host must be a .invalid name: scheme://[userinfo@]host.invalid[:port], then a path, query or the end
+   -- the URL's host must be a .invalid name: scheme://host.invalid[:port], then a path, query or the end. No
+   -- userinfo: a credential there would survive, and a client may read a backslash in it as the end of the host
    WHERE key ~* '[._]url$' AND key NOT IN ('report.url')
-     AND value !~* '^[a-z][a-z0-9+.-]*://([^/?#@]*@)?[a-z0-9.-]*\.invalid(:[0-9]+)?([/?#]|$)';
+     AND value !~* '^[a-z][a-z0-9+.-]*://[a-z0-9.-]*\.invalid(:[0-9]+)?([/?#]|$)';
   IF n > 0 THEN bad := bad || format('url parameters not on .invalid: %s', n); END IF;
   SELECT count(*) INTO n FROM ir_config_parameter WHERE key = 'web.base.url.freeze' AND value = 'True';
   IF n <> 1 THEN bad := bad || 'web.base.url not frozen'::text; END IF;

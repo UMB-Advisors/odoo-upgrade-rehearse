@@ -187,6 +187,9 @@ class TestGateFile(Case):
                     f"[ \"$1 $2\" = \"image inspect\" ] && {{ echo \"sha256:{'c' * 64} odoo@sha256:{'b' * 64} \"; exit 0; }}\nexit 1\n")
         _, recipe, _ = self.rehearse("--gate-file", self.gate(pin=pin), src="odoo:19.0")
         self.assertNotIn("CONTROL", recipe)
+        # a digest on the source only: the floating pin still names what production pulls
+        _, recipe, _ = self.rehearse("--gate-file", self.gate(pin="odoo:19.0"), src="odoo:19.0@sha256:" + "a" * 64)
+        self.assertIn("is a floating tag, not a dated build or digest", recipe)
 
     def assert_refused(self, gate_path, why):
         p, _, _ = self.rehearse("--gate-file", gate_path)
@@ -499,7 +502,7 @@ class TestCannotPassProof(unittest.TestCase):
         self.assertEqual(self.verdict(0, 0), "held")
         self.assertEqual(self.verdict(0, 1), "DID NOT HOLD")
 
-    def tamper_1(self, name):
+    def tamper_1(self, name, setup=None):
         t = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, t)
         fs = os.path.join(t, "w", "data", "filestore", "mig")
@@ -508,14 +511,18 @@ class TestCannotPassProof(unittest.TestCase):
                           ("w/data/filestore/mig/ab/" + "a" * 40, "content")):
             with open(os.path.join(t, rel), "w") as f:
                 f.write(body)
+        if setup:
+            setup(t)
         stubs = (f"work={t}/w out={t}\n"
-                 f"psql_db() {{ case \"$*\" in *store_fname*) echo '7 {name}' ;; esac; return 0; }}\n"
+                 f"psql_db() {{ case \"$*\" in *store_fname*) echo \"$*\" > {t}/attachment.sql; echo '7 {name}' ;; esac;"
+                 " return 0; }\n"
                  "proof_run() { [ -e \"$work/data/filestore/mig/ab/" + "a" * 40 + "\" ] || echo PROOF-SAW-IT-MISSING; }\n"
                  "probe_tampers() { :; }; manifest_tampers() { :; }; removed_data_tampers() { :; }; verify() { :; }\n")
         p = subprocess.run(["bash", "-c", stubs + function("cannot_pass") + "cannot_pass; echo rc=$?\n"],
                            capture_output=True, stdin=subprocess.DEVNULL, text=True)
         files = {rel: text_of(os.path.join(t, rel)) if os.path.exists(os.path.join(t, rel)) else None
-                 for rel in ("w/victim", "w/victim.rehearsebak", "w/data/filestore/mig/ab/" + "a" * 40)}
+                 for rel in ("w/victim", "w/victim.rehearsebak", "w/data/filestore/mig/ab/" + "a" * 40,
+                             "w/outside/" + "c" * 40, "attachment.sql")}
         return p.stdout, files
 
     def test_tamper_1_never_moves_a_file_outside_the_filestore(self):
@@ -524,6 +531,44 @@ class TestCannotPassProof(unittest.TestCase):
         self.assertEqual(files["w/victim.rehearsebak"], "an older backup", out)
         self.assertNotIn("PROOF-SAW-IT-MISSING", out)
         self.assertIn("rc=1", out)  # the proof cannot be run as asked: it does not hold
+
+    def test_tamper_1_never_moves_through_a_symlinked_directory(self):
+        def setup(t):  # the copy's filestore has a prefix dir that is a link to a dir outside it
+            os.makedirs(os.path.join(t, "w", "outside"))
+            with open(os.path.join(t, "w", "outside", "c" * 40), "w") as f:
+                f.write("outside")
+            os.symlink(os.path.join(t, "w", "outside"), os.path.join(t, "w", "data", "filestore", "mig", "cd"))
+        out, files = self.tamper_1("cd/" + "c" * 40, setup)
+        self.assertEqual(files["w/outside/" + "c" * 40], "outside", out)
+        self.assertNotIn("PROOF-SAW-IT-MISSING", out)
+        self.assertIn("rc=1", out)
+
+    def test_tamper_1_never_writes_over_a_dangling_backup_link(self):
+        def setup(t):
+            os.symlink(os.path.join(t, "w", "planted"),
+                       os.path.join(t, "w", "data", "filestore", "mig", "ab", "a" * 40 + ".rehearsebak"))
+        out, files = self.tamper_1("ab/" + "a" * 40, setup)
+        self.assertEqual(files["w/data/filestore/mig/ab/" + "a" * 40], "content", out)
+        self.assertNotIn("PROOF-SAW-IT-MISSING", out)
+        self.assertIn("rc=1", out)
+
+    @unittest.skipUnless(os.environ.get("REHEARSE_TEST_PG"), "REHEARSE_TEST_PG not set (needs a throwaway PostgreSQL)")
+    def test_tamper_1_picks_a_stored_attachment_of_any_form(self):
+        # a copy whose only stored attachment has another form must reach the "not moved" branch (proof not
+        # held), not read as a copy with no stored attachment
+        import psycopg2
+        _, files = self.tamper_1("ab/" + "a" * 40)
+        sql = files["attachment.sql"].split("-c ", 1)[1].strip()
+        conn = psycopg2.connect(os.environ["REHEARSE_TEST_PG"])
+        self.addCleanup(conn.close)
+        cr = conn.cursor()
+        cr.execute("CREATE TEMP TABLE ir_attachment (id int, store_fname text, url text)")
+        cr.execute("INSERT INTO ir_attachment VALUES (7, 'custom/blob', NULL), (8, NULL, NULL)")
+        cr.execute(sql)
+        self.assertEqual(cr.fetchall(), [(7, "custom/blob")])
+        cr.execute("INSERT INTO ir_attachment VALUES (9, 'ab/" + "a" * 40 + "', NULL)")
+        cr.execute(sql)
+        self.assertEqual(cr.fetchall(), [(9, "ab/" + "a" * 40)])  # Odoo's own form first
 
     def test_tamper_1_moves_an_odoo_store_fname_aside_and_back(self):
         out, files = self.tamper_1("ab/" + "a" * 40)

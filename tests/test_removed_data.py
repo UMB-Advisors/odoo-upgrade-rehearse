@@ -215,6 +215,9 @@ class TestRemovedDataExplains(unittest.TestCase):
             self.assertIn("discuss.channel:6", r["data"]["unexplained"], log)
         r, _, _ = self.counts(CHAT, tgt, stage("mail") + head + " DELETE FROM discuss_channel\n WHERE id IN (6)\n")
         self.assertNotIn("discuss.channel:6", r["data"]["unexplained"], r)
+        # a RETURNING clause deletes nothing more: still a delete of chat 9 only
+        r, _, _ = self.counts(CHAT, tgt, stage("mail") + head + " DELETE FROM discuss_channel WHERE id IN (9) RETURNING id\n")
+        self.assertIn("discuss.channel:6", r["data"]["unexplained"], r)
 
     def test_matrix_ids_line_uses_the_same_explanation(self):
         s, d = self.db(CHAT + ATT), self.db(CHAT_KEPT + ATT_KEPT)

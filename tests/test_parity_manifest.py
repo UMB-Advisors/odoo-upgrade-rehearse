@@ -210,6 +210,33 @@ class TestManifestClassification(unittest.TestCase):
                               "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.thing', 9, 'mod', 'nine');")
         self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
 
+    RENAMED = ("INSERT INTO ir_model (model, transient) VALUES ('x.old', false), ('x.new', false);"
+               "CREATE TABLE x_new (id int PRIMARY KEY, create_date timestamp);")
+
+    def renamed_counts(self, src, dst):
+        s, d = self.db(src), self.db(dst)
+        renames = {"x.old": "x.new"}
+        run = pv.Run()
+        path = os.path.join(self.tmp, uuid.uuid4().hex + ".log")
+        with open(path, "w") as f:
+            f.write(LOG_HEAD)
+        pv.check_counts(run, s, d, pv.Explain(s, d, path, None, renames), renames)
+        return run.results
+
+    def test_rows_of_a_renamed_model_empty_on_the_source_are_compared(self):
+        # x.old is empty on the source and renamed to x.new, a model new in the target: x.new's row 9 is new
+        res = self.renamed_counts("CREATE TABLE x_old (id int PRIMARY KEY, create_date timestamp);"
+                                  "INSERT INTO ir_model (model, transient) VALUES ('x.old', false);",
+                                  self.RENAMED + f"INSERT INTO x_new VALUES (9, {NEW});")
+        self.assertEqual(self.line(res, "rows per model")["status"], "FAIL", res)
+
+    def test_rows_a_rename_carried_into_a_successor_empty_on_the_source_are_not_new(self):
+        # x.old's row 4 is kept as x.new's row 4; x.new is empty on the source: one comparison, no new row
+        res = self.renamed_counts(self.RENAMED + "CREATE TABLE x_old (id int PRIMARY KEY, create_date timestamp);"
+                                  f"INSERT INTO x_old VALUES (4, {OLD});",
+                                  self.RENAMED + f"INSERT INTO x_new VALUES (4, {OLD});")
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+
     def test_no_log_explains_nothing(self):
         s = self.db(f"INSERT INTO x_thing VALUES (1, {OLD}), (2, {OLD});" + self.OWNED)
         d = self.db(f"INSERT INTO x_thing VALUES (2, {OLD});")

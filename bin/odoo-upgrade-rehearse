@@ -166,9 +166,10 @@ canon() {
 }
 dated='^odoo:[0-9]+\.[0-9]+-[0-9]{8}$'
 # the source image is fixed: an official dated build, a digest, a mirror's dated build the gate pins, or the gate
-# pin's digest, matched
+# pin's digest, matched. With a pin, only the pin can fix it: a source digest under a floating pin fixes the
+# rehearsal's image, not the one production pulls by that tag
 pinned=0 c=$(canon "$srcimage")
-[[ $c =~ $dated || $srcimage == *@sha256:* ]] && pinned=1
+[ -z "$g_pin" ] && [[ $c =~ $dated || $srcimage == *@sha256:* ]] && pinned=1
 if [ -n "$g_pin" ]; then
   if [ "$c" = "$(canon "$g_pin")" ]; then [[ ${c##*/} =~ $dated ]] && pinned=1
   else control+=("source image $srcimage is not the gate pin $g_pin"); fi
@@ -615,16 +616,21 @@ probe_tampers() {  # tampers 4-8; returns the number that did not FAIL as requir
 cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must FAIL its own check line
   # tampers 1, 2 and 9 change mig in place and revert it (the verifier reads mig's filestore); the others use scratch copies
   local ok=0 ran=0 aid fname f mid lid sid
-  # store_fname comes from the copy: only Odoo's own form (sha1 prefix dir / sha1) is moved, so no name can
-  # leave the filestore, and the backup name cannot already exist
+  # store_fname comes from the copy: only Odoo's own form (sha1 prefix dir / sha1) is moved, and only a regular
+  # file that resolves inside the filestore (no symlinked file or dir), to a backup name nothing holds yet, not
+  # even a dangling link. A copy whose stored attachments all have another form cannot be tampered: not held
+  local fsdir
   read -r aid fname < <(psql_db mig -At -F' ' -c "SELECT id, store_fname FROM ir_attachment
-      WHERE store_fname ~ '^[0-9a-f]{2}/[0-9a-f]{40}\$' AND (url IS NULL OR url NOT LIKE '/web/assets/%') ORDER BY id LIMIT 1")
+      WHERE store_fname IS NOT NULL AND (url IS NULL OR url NOT LIKE '/web/assets/%')
+      ORDER BY store_fname !~ '^[0-9a-f]{2}/[0-9a-f]{40}\$', id LIMIT 1")
   if [ -n "$aid" ] && ! [[ $fname =~ ^[0-9a-f]{2}/[0-9a-f]{40}$ ]]; then
     echo "-- tamper 1: attachment id=$aid has store_fname outside Odoo's form; not moved"; ok=1
   elif [ -n "$aid" ]; then
     echo "-- tamper 1: mv filestore/mig/$fname aside (attachment id=$aid)"; ran=$((ran + 1))
+    fsdir=$(realpath -e "$work/data/filestore/mig" 2>/dev/null)
     f=$work/data/filestore/mig/$fname
-    if [ -f "$f" ] && [ ! -e "$f.rehearsebak" ] && mv "$f" "$f.rehearsebak"; then
+    if [ -n "$fsdir" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && [ "$(realpath -e "$f")" = "$fsdir/$fname" ] &&
+        [ ! -e "$f.rehearsebak" ] && [ ! -L "$f.rehearsebak" ] && mv "$f" "$f.rehearsebak"; then
       proof_run dropped-attachment mig "files: every migrated attachment resolves to a file with its sha1" || ok=1
       mv "$f.rehearsebak" "$f"
     else echo "tamper 1: cannot move $fname aside"; ok=1; fi
