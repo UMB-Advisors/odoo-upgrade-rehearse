@@ -280,6 +280,17 @@ class TestManifestClassification(PgCase):
            f"INSERT INTO ir_act_window VALUES (5, {OLD}); INSERT INTO ir_act_window_view VALUES (1, {OLD});"
            "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.actions.act_window', 5, 'mod', 'w5');")
 
+    def test_an_action_xmlid_owns_no_row_of_another_subtype(self):
+        # one id space, a table per subtype: window action 8 with its xmlid and a planted server action 8 beside it.
+        # The xmlid names the window action only, so the server action is unexplained
+        w8 = (f"INSERT INTO ir_act_window VALUES (8, {NEW});"
+              "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.actions.act_window', 8, 'mod', 'w8');")
+        ok = self.counts(self.INH, self.INH + w8)
+        self.assertEqual(self.line(ok, "rows per model")["status"], "PASS", ok)
+        r = self.line(self.counts(self.INH, self.INH + w8 + f"INSERT INTO ir_act_server VALUES (8, {NEW});"), "rows per model")
+        self.assertEqual(r["status"], "FAIL", r)
+        self.assertIn("ir.actions.server:8", r["data"]["unexplained"], r)
+
     def test_a_window_view_xmlid_owns_no_action(self):
         # ir.actions.act_window.view is no action (own table and sequence, no INHERITS); fam() put it in
         # the actions' id space, so its xmlid res_id 7 explained a new action 7

@@ -499,7 +499,13 @@ class Explain:
         return out
 
     def owner(self, side, model, rid):
-        return self.own[side].get((fam(model), rid))
+        o = self.own[side].get((fam(model), rid))
+        if o and model in ACTION_SUBTYPES:
+            # the subtypes share one id space but each has its own table and primary key: an xmlid of another subtype
+            # names another row, so it owns none of this one (a window action's xmlid explained a planted server
+            # action of its id
+            o = [x for x in o if x[3] == model or x[3] not in ACTION_SUBTYPES] or None
+        return o
 
     def module_of(self, model, rid):
         """the owning module named in a FAIL line (source xmlid), with its manifest fate"""
@@ -1175,7 +1181,7 @@ class Explain:
 
     def new(self, model, rid, depth=0):
         """reason a target id that the source lacks may exist, or None"""
-        key = (fam(model), rid)
+        key = (model if model in ACTION_SUBTYPES else fam(model), rid)  # a subtype row is its own (see owner)
         if key in self.memo_new:
             return self.memo_new[key]
         self.memo_new[key] = None
@@ -1416,6 +1422,9 @@ def report(run, area, name, bad, info, keys, explained_name=None, data=None):
 
 # models whose _table is not model.replace(".", "_") in Odoo 19 and 20 core (grep `_table =` over both images); a
 # probe snapshot's "tables" (every registered model's _table, custom modules included) overrides this
+# the action subtypes with a table of their own (ir_act_*, INHERITS ir_actions): one id space, a row per table
+ACTION_SUBTYPES = {"ir.actions.act_window", "ir.actions.act_url", "ir.actions.server", "ir.actions.client",
+                   "ir.actions.report"}
 MODEL_TABLES = {
     "ir.actions.actions": "ir_actions", "ir.actions.act_window": "ir_act_window", "ir.actions.act_url": "ir_act_url",
     "ir.actions.server": "ir_act_server", "ir.actions.client": "ir_act_client", "ir.actions.report": "ir_act_report_xml",
