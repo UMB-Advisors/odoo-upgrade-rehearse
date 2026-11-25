@@ -904,6 +904,18 @@ class TestUChildren(PgCase):
         res = self.track(self.message() + self.tv(200, 100, 1, None, None, 5, 9) + self.tv(201, 100, 2, "Alpha", "Beta", None, None))
         self.assertFails(res, "mail.tracking.value", "mail.tracking.value:200")
 
+    BOOL = ("ALTER TABLE x_rec ADD COLUMN flag bool;"
+            "INSERT INTO ir_model_fields VALUES (4, 'x.rec', 'flag', 'boolean', true, NULL, NULL, NULL, 100);")
+
+    def test_a_boolean_tracking_value_is_stored_as_0_or_1(self):
+        # Odoo stores a tracked boolean as 0 or 1: 0 -> 17 is no value -u wrote, though bool(17) is True
+        src = self.TSRC + self.BOOL + "UPDATE x_rec SET flag = false;"
+        dst = self.TDST + self.BOOL + "UPDATE x_rec SET flag = true;"
+        self.assertPass(self.track(self.tracked() + self.tv(202, 100, 4, None, None, 0, 1), src=src, dst=dst),
+                        "mail.tracking.value", 3)
+        res = self.track(self.tracked() + self.tv(202, 100, 4, None, None, 0, 17), src=src, dst=dst)
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:202")
+
     def test_two_writes_chain_from_the_source_to_the_target(self):
         rows = (self.message(100) + self.message(101) + self.tv(200, 100, 1, None, None, 5, 6) + self.tv(201, 101, 1, None, None, 6, 7)
                 + self.tv(202, 100, 2, "Alpha", "Beta", None, None))
@@ -996,13 +1008,24 @@ class TestUChildren(PgCase):
 
     def test_variants_follow_the_templates_always_attribute_lines(self):
         attrs = ("INSERT INTO product_attribute VALUES (1, 'always'), (2, 'dynamic');"
-                 "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true), (2, 9, 2, true);"
-                 "INSERT INTO product_template_attribute_value VALUES (3, 1, true), (4, 1, true), (5, 1, false), (6, 2, true);")
+                 "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true);"
+                 "INSERT INTO product_template_attribute_value VALUES (3, 1, true), (4, 1, true), (5, 1, false);")
         res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="4") + self.image())
-        self.assertPass(res, self.PL, 8)  # two variants (the dynamic line makes none, the inactive value none), image, files
+        self.assertPass(res, self.PL, 8)  # two variants (the inactive value makes none), image, files
         res = self.prod(attrs + self.variant(90, comb="3") + self.image())
         self.assertFails(res, self.PL, "product.product:missing:template 9 variant 4")
         res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="") + self.image())
+        self.assertFails(res, self.PL, "product.product:91")
+
+    def test_a_template_with_a_dynamic_attribute_line_gets_no_variant(self):
+        # 20.0 _create_variant_ids skips the whole template when has_dynamic_attributes(): the always line's two
+        # combinations are not made either (the old test expected them)
+        attrs = ("INSERT INTO product_attribute VALUES (1, 'always'), (2, 'dynamic');"
+                 "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true), (2, 9, 2, true);"
+                 "INSERT INTO product_template_attribute_value VALUES (3, 1, true), (4, 1, true), (5, 1, false), (6, 2, true);")
+        self.assertPass(self.prod(attrs + self.image()), self.PL, 6)  # image and files only
+        res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="4") + self.image())
+        self.assertFails(res, self.PL, "product.product:90")
         self.assertFails(res, self.PL, "product.product:91")
 
     def test_without_website_sale_no_extra_image_is_expected_or_taken(self):
@@ -1042,6 +1065,30 @@ class TestUChildren(PgCase):
         self.assertFails(res, self.AL, "resource.calendar.attendance:missing:calendar 3 0 8.0-16.0")
         # a calendar -u made that this verifier has no data pinned for: its attendances are nobody's
         self.assertFails(self.run_u(self.CAL, self.CAL + self.work(name="another_calendar")), self.AL, "resource.calendar.attendance:31")
+
+    PINLOST = "resource.calendar.attendance:missing:mrp.mrp_workcenter_calendar, the calendar -u loads, and its 5 attendances"
+
+    def test_the_pinned_calendar_lost_with_its_attendances_is_missing(self):
+        # mrp installed, the source without the calendar: -u loads it, so deleting it (cascading its five attendances)
+        # or leaving only a dangling xmlid is missing, not "0 expected"
+        self.assertFails(self.run_u(self.CAL, self.CAL), self.AL, self.PINLOST)
+        dangling = "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('resource.calendar', 3, 'mrp', 'mrp_workcenter_calendar');"
+        self.assertFails(self.run_u(self.CAL, self.CAL + dangling), self.AL, self.PINLOST)
+        # without mrp on the target nothing is expected; with the calendar already on the source it is not -u's
+        nomrp = self.CAL.replace("('mrp', 'installed')", "('mrp', 'uninstalled')")
+        self.assertPass(self.run_u(nomrp, nomrp), self.AL, 0)
+        self.assertPass(self.run_u(self.CAL + dangling, self.CAL + dangling), self.AL, 0)
+
+    def test_an_attendance_with_another_day_period_or_a_date_fails(self):
+        cols = "ALTER TABLE resource_calendar_attendance ADD COLUMN day_period text, ADD COLUMN date date;"
+        full = "UPDATE resource_calendar_attendance SET day_period = 'full_day' WHERE calendar_id = 3;"
+        self.assertPass(self.run_u(self.CAL + cols, self.CAL + cols + self.work() + full), self.AL, 5)
+        res = self.run_u(self.CAL + cols, self.CAL + cols + self.work() + full
+                         + "UPDATE resource_calendar_attendance SET day_period = 'morning' WHERE id = 31;")
+        self.assertFails(res, self.AL, "resource.calendar.attendance:31")
+        res = self.run_u(self.CAL + cols, self.CAL + cols + self.work() + full
+                         + "UPDATE resource_calendar_attendance SET date = '2026-11-16' WHERE id = 31;")
+        self.assertFails(res, self.AL, "resource.calendar.attendance:31")
 
     # ---- calendar.calendar and calendar.user
     CALLOG = "2026-11-14 20:00:03,000 1 INFO mig odoo.modules.migration: module calendar: Running upgrade [20.0.1.1>] post-migration\n"
@@ -1101,6 +1148,24 @@ class TestUChildren(PgCase):
     def test_without_the_calendar_post_migration_stage_nothing_is_explained(self):
         res = self.cal(self.legit(), log="")
         self.assertFails(res, self.CL, "calendar.calendar:1")
+
+    def test_calendar_installed_without_the_stage_and_without_calendars_is_missing(self):
+        # calendar installed on a 20 target, no calendar table on the 19 source: the post-migration must run, so an
+        # absent stage with no calendar is every eligible user's calendar missing, not "0 expected"
+        res = self.cal("INSERT INTO ir_module_module (name, state) VALUES ('calendar', 'installed');", log="")
+        self.assertFails(res, self.CL, "calendar.calendar:missing:calendar 20.0.1.1 post-migration not in the log (2 users)")
+        self.assertPass(self.cal(self.legit() + "INSERT INTO ir_module_module (name, state) VALUES ('calendar', 'installed');"),
+                        self.CL, 4)
+
+    def test_privacy_comes_from_the_source_settings(self):
+        # a private 19 preference made public on the target settings and on the calendar passes no more: the
+        # post-migration copies the 19 value, so the expectation is read from the source
+        src = (self.CALSRC + "CREATE TABLE res_users_settings (id serial, user_id int, calendar_default_privacy text);"
+               "INSERT INTO res_users_settings (user_id, calendar_default_privacy) VALUES (3, 'private'), (2, 'bogus');")
+        self.assertPass(self.cal(self.legit(), src=src), self.CL, 4)
+        res = self.cal(self.primary(1, 2, "Ann") + self.primary(2, 3, "Bob", "public")
+                       + "UPDATE res_users_settings SET calendar_default_privacy = 'public' WHERE user_id = 3;", src=src)
+        self.assertFails(res, self.CL, "calendar.calendar:2")
 
     def test_a_user_whose_share_differs_between_the_sides_explains_nothing(self):
         src = self.CALSRC.replace("(4, 40, true, NULL)", "(4, 40, false, NULL)")

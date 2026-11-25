@@ -61,7 +61,9 @@ def _move(root, base, src, dst, before_move=None):
         leaf = src.split("/")[1]
         dst_leaf = dst.split("/")[1]
         try:
-            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+            # O_NONBLOCK: a FIFO at the name opens at once and fails the regular-file check, instead of blocking the
+            # proof on a writer that never comes; a regular file ignores the flag
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
         except OSError as e:
             raise Refused(f"open {src}: {e.strerror}")
         try:  # fd stays open to the end: the inode cannot be freed, so no swapped file can reuse its number

@@ -221,6 +221,20 @@ class TestCompanyContexts(Base):
                 (res,) = [r for r in run.results if r["check"].startswith(TITLE)]
                 self.assertEqual(res["status"], status, (row, bound, res))
 
+    def test_a_narrowing_bound_sums_the_cells_it_covers_contexts_included(self):
+        # the narrowings TSV bounds the records an entry excuses summed over every cell it covers. Roles 8 and 8@2 each
+        # lose record 2: two cells, 2 records against a * row's bound, so a bound of 1 FAILs (the widenings' per-user
+        # dedupe is not the narrowings' rule
+        src, mig = self.snap([1, 2]), self.snap([1])
+        src["access"]["8"]["mail.message"]["create"] = [True, [[1, 2]]]
+        for bound, status in ((2, "PASS"), (1, "FAIL")):
+            run = pv.Run()
+            rules = pv.AccessRules(pv.read_narrowings(self.tsv([("mail.message", "create", "*", bound, "lost")])),
+                                   pv.read_widenings(self.tsv([]), SIGNER), SIGNER)
+            pv.check_effective_access(run, src, mig, rules, ({}, []))
+            (res,) = [r for r in run.results if r["check"].startswith("narrowings documented")]
+            self.assertEqual(res["status"], status, (bound, res))
+
     def test_the_company_contexts_not_tested_are_named_on_their_own_line(self):
         # decision 15 #4: a PASS says which company contexts it did not test, and which UID@CID roles it did
         run = pv.Run()

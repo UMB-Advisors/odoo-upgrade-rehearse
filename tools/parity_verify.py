@@ -924,6 +924,8 @@ class Explain:
                 ok = len({c[1] for c in chain}) == len(chain)
                 for k, (tid, mid, old, new, _t) in enumerate(chain):
                     o, n = norm(old[col]), norm(new[col])
+                    # a boolean is tracked as 0 or 1: any other integer is no value -u wrote
+                    ok = ok and (ttype != "boolean" or (old[col] in (None, 0, 1) and new[col] in (None, 0, 1)))
                     ok = ok and o != n and (o == prev if k or alive else True)
                     prev = n
                 end = shown(self._fval("dst", model, res, fname))
@@ -970,7 +972,7 @@ class Explain:
     def _u_variants(self, st):
         """product.product, product.image and the image files, for the product.template rows -u created.
         - variants: one per combination of the active values of the template's create_variant='always' attribute lines
-          (a template with none has one variant with an empty combination);
+          (a template with none has one variant with an empty combination; one with a dynamic line has none);
         - extra image (website_sale `_set_extra_image_from_main_image`, on a template written with an image_1920): when
           website_sale is installed and the template has an image_1920 file, exactly one product.image named like the
           template, sequence -1, made by -u, whose files are the template's own image files (same field, same sha1)."""
@@ -991,6 +993,12 @@ class Explain:
                      ORDER BY l.id""", (tid,))
                 combos = [[r[0] for r in q(self.d, "SELECT id FROM product_template_attribute_value WHERE attribute_line_id = %s "
                                                    "AND ptav_active", (line[0],))] for line in lines]
+                # 20.0 _create_variant_ids: a template with a dynamic attribute line (one with values) gets no variant at
+                # all, not the product of its other lines
+                dynamic = q(self.d, f"""SELECT 1 FROM product_template_attribute_line l JOIN product_attribute a ON a.id = l.attribute_id
+                     WHERE l.product_tmpl_id = %s AND a.create_variant = 'dynamic'{' AND l.active' if 'active' in lcols else ''}
+                     AND EXISTS (SELECT 1 FROM product_template_attribute_value v WHERE v.attribute_line_id = l.id)""", (tid,))
+                combos = [[]] if dynamic else combos
             want = [",".join(str(i) for i in sorted(c)) for c in itertools.product(*combos)]
             expected += len(want)
             got = [r for r in variants.pop(tid, []) if self._in_u(r[3])]
@@ -1050,21 +1058,28 @@ class Explain:
         if not table_exists(self.d, "resource_calendar_attendance"):
             return
         have = columns(self.d, "resource_calendar_attendance")
-        cols = ["calendar_id", "dayofweek", "hour_from", "hour_to", "duration_hours", "create_date"]
+        cols = ["calendar_id", "dayofweek", "hour_from", "hour_to", "duration_hours", "create_date", "day_period", "date"]
         att = collections.defaultdict(list)
         for r in self._new_rows("resource_calendar_attendance", cols):
             att[r[1]].append(r)
-        why, missing, expected = {}, [], 0
+        why, missing, expected, loaded = {}, [], 0, set()
+
+        def period(a, b, dur):  # 20.0 resource.calendar.attendance _compute_day_period, the pinned calendars' 8 hours per day
+            if dur is not None and dur > 0.75 * 8:
+                return "full_day"
+            return "afternoon" if a and b and (a > 12 or 12 - a <= b - 12) else "morning"
         for cid, created in [(r[0], r[1]) for r in self._new_rows("resource_calendar", ["create_date"])]:
             o = self.owner("dst", "resource.calendar", cid)
             pinned = U_CALENDAR_DATA.get((o[0][0], o[0][1])) if o else None
             if not pinned or not self._in_u(created):
                 continue
-            want = [(str(d), float(a), float(b), None if dur is None or "duration_hours" not in have else float(dur))
-                    for d, a, b, dur in pinned]
+            loaded.add((o[0][0], o[0][1]))
+            want = [(str(d), float(a), float(b), None if dur is None or "duration_hours" not in have else float(dur),
+                     period(a, b, dur) if "day_period" in have else None, None) for d, a, b, dur in pinned]
             expected += len(want)
             pool = [r for r in att.pop(cid, []) if self._in_u(r[6])]
-            key = lambda r: (str(r[2]), float(r[3]), float(r[4]), None if r[5] is None or "duration_hours" not in have else float(r[5]))  # noqa: E731
+            key = lambda r: (str(r[2]), float(r[3]), float(r[4]), None if r[5] is None or "duration_hours" not in have else float(r[5]),  # noqa: E731
+                             r[7], r[8])
             ok, _x, absent = self._multiset_diff([key(r) for r in pool], want)
             for k in ok:
                 r = next(r for r in pool if key(r) == k)
@@ -1073,14 +1088,30 @@ class Explain:
                                                               f"record -u loaded")
             att[cid] = pool
             missing += [f"resource.calendar.attendance:missing:calendar {cid} {k[0]} {k[1]}-{k[2]}" for k in absent]
+        # a pinned calendar the source lacks, of a module installed on the target, is one -u loads: gone with its attendances
+        # (the parent is no source id, so no count sees it) it is missing, and so are they
+        for (mod, name), pinned in sorted(U_CALENDAR_DATA.items()):
+            if (mod, name) in loaded or not self._installed("dst", mod) or self._installed("src", mod) is None:
+                continue
+            if q(self.s, "SELECT 1 FROM ir_model_data WHERE model = 'resource.calendar' AND module = %s AND name = %s", (mod, name)):
+                continue
+            expected += len(pinned)
+            missing.append(f"resource.calendar.attendance:missing:{mod}.{name}, the calendar -u loads, and its {len(pinned)} attendances")
         st["why"].update(why)
         st["lines"].append(("resource.calendar.attendance", expected, missing,
                             [f"resource.calendar.attendance:{r[0]}" for rs in att.values() for r in rs]))
 
+    def _installed(self, side, module):
+        """True/False: MODULE is installed on SIDE; None: SIDE has no ir_module_module or ir_model_data to tell"""
+        cr = self.cr[side]
+        if not (table_exists(cr, "ir_module_module") and table_exists(cr, "ir_model_data")):
+            return None
+        return bool(q(cr, "SELECT 1 FROM ir_module_module WHERE name = %s AND state = 'installed'", (module,)))
+
     def _u_calendars(self, st):
         """calendar.calendar and calendar.user: calendar 20.0.1.1 post-migration calls res.users._generate_primary_calendar
         for the users `share = false` (active or not) that have no primary calendar, which makes, per user, one calendar
-        named like the user (privacy: the user's settings value when it is public, private or confidential, else the
+        named like the user (privacy: the user's source settings value when it is public, private or confidential, else the
         calendar.default_privacy parameter, public by default) and one calendar.user: the user, primary, owner, filter
         active and checked, named like the user; res.users.primary_calendar_id points at it. The source has no calendar
         table, so every `share = false` user of the target is eligible; a user whose `share` differs between the two
@@ -1094,13 +1125,23 @@ class Explain:
         share_d = {r[0]: r[1] for r in q(self.d, "SELECT id, share FROM res_users")}
         share_s = {r[0]: r[1] for r in q(self.s, "SELECT id, share FROM res_users")} if table_exists(self.s, "res_users") else {}
         moved = sorted(u for u, sh in share_s.items() if u in share_d and share_d[u] != sh)
+        # calendar installed on the target, no calendar table on the source (19): the stage must run, so without it every
+        # eligible user's calendar is missing instead of "0 expected"
+        if self.cal_post is None and not moved and not table_exists(self.s, "calendar_calendar") and self._installed("dst", "calendar"):
+            eligible = [u for u, sh in share_d.items() if not sh]
+            expected += 2 * len(eligible)
+            missing.append(f"calendar.calendar:missing:calendar 20.0.1.1 post-migration not in the log ({len(eligible)} users)")
         if self.cal_post is not None and not moved:
             names = {r[0]: r[1] for r in q(self.d, "SELECT u.id, p.name FROM res_users u "
                                                    "JOIN res_partner p ON p.id = u.partner_id")}
             param = q(self.d, "SELECT value FROM ir_config_parameter WHERE key = 'calendar.default_privacy'")
             default = param[0][0] if param and param[0][0] else "public"
-            settings = {r[0]: r[1] for r in q(self.d, "SELECT user_id, calendar_default_privacy FROM res_users_settings")} \
-                if table_exists(self.d, "res_users_settings") and "calendar_default_privacy" in columns(self.d, "res_users_settings") else {}
+            # the privacy the post-migration copies is the 19 settings value: read it from the source, where -u cannot have
+            # changed it (the target's copy only when the source has none to read)
+            sset = self.s if table_exists(self.s, "res_users_settings") and "calendar_default_privacy" in columns(
+                self.s, "res_users_settings") else self.d
+            settings = {r[0]: r[1] for r in q(sset, "SELECT user_id, calendar_default_privacy FROM res_users_settings")} \
+                if table_exists(sset, "res_users_settings") and "calendar_default_privacy" in columns(sset, "res_users_settings") else {}
             primary = {r[0]: r[1] for r in q(self.d, "SELECT id, primary_calendar_id FROM res_users")} \
                 if "primary_calendar_id" in columns(self.d, "res_users") else {}
             for uid in sorted(u for u, sh in share_d.items() if not sh):
@@ -2051,10 +2092,11 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
         if key is None:
             undocumented.append(entry)
             continue
-        used[key] = used.get(key, set()) | n
+        # summed over every cell the entry covers (access_narrowings.tsv): the widenings' per-user dedupe is not theirs
+        used[key] = used.get(key, 0) + len(n)
         documented += 1
-    over = [f"{'/'.join(k)}: {len(n)} records narrowed, bound {narrowings[k]}" for k, n in sorted(used.items())
-            if len(n) > narrowings[k]]
+    over = [f"{'/'.join(k)}: {n} records narrowed, bound {narrowings[k]}" for k, n in sorted(used.items())
+            if n > narrowings[k]]
     undocumented += over
     run.add("access", f"narrowings documented in the narrowings TSV ({documented} documented)",
             not undocumented, "; ".join(undocumented[:10]) + f" ({len(undocumented)} undocumented)" if undocumented else None,

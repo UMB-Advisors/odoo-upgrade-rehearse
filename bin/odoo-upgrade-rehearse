@@ -77,11 +77,12 @@
 # 'Migrated from v19 (<custom ACL>)' row for another group (SKIP when the source has no custom ACL), tampers 18-20 the
 # shapes only an exact rebuild of ir_access() from the source catches (a read row and the write row under a rule's domain
 # merged into one unrestricted row; a create row from a rule no ACL grants create; a module ACL padded with a custom
-# one; each SKIPs without its source rows): each must be listed as unexplained. Tampers 21-30 guard the child rows -u
+# one; each SKIPs without its source rows): each must be listed as unexplained. Tampers 21-31 guard the child rows -u
 # makes through a parent that is no (res_model, res_id) pair, each class derived exactly (a row it should have made, and
 # a row it does not make, FAIL the class's own line "counts: -u children: ..."): a tracking value deleted or planted
 # (21, 22), a variant deleted or planted (23, 24), an extra image's file deleted or planted (25, 26), an attendance of
-# the calendar -u loaded deleted or changed (27, 28), a primary calendar deleted or one planted for a share user (29, 30).
+# the calendar -u loaded deleted or changed (27, 28), a primary calendar deleted or one planted for a share user (29, 30),
+# and the calendar -u loaded deleted with its attendances (31).
 # Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
 # longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
 # anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
@@ -512,7 +513,7 @@ db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no
   psql_db postgres -c "DROP DATABASE IF EXISTS proof"
   return $ok
 }
-manifest_tampers() {  # tampers 10-12 and 15-30: what the id explanations cover must not hide a real loss or addition
+manifest_tampers() {  # tampers 10-12 and 15-31: what the id explanations cover must not hide a real loss or addition
   local bad=0 pid aid c m f cid rid v t nid aname mmodel gid xg mid ur uu rname rmodel rgid aname2 pname pmodel pgid caname
   pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
       SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
@@ -655,7 +656,7 @@ manifest_tampers() {  # tampers 10-12 and 15-30: what the id explanations cover 
           true, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')" || bad=$((bad + 1))
     else echo "-- tamper 20: SKIP, no module ACL beside a custom ACL on one model"; fi
   fi
-  # tampers 21-30: the child rows -u makes through a parent that is no (res_model, res_id) pair are derived exactly
+  # tampers 21-31: the child rows -u makes through a parent that is no (res_model, res_id) pair are derived exactly
   # (mail.tracking.value, product variants, images and files, calendar attendances, primary calendars), so a row -u should
   # have made and a row it does not make each FAIL the class's own line. A copy without the module SKIPs the pair: no proof there
   local smax pmax tid2 vid2 amax cmax uid su n2 iid
@@ -708,7 +709,12 @@ manifest_tampers() {  # tampers 10-12 and 15-30: what the id explanations cover 
     echo "-- tamper 28: end attendance $aid an hour later than the calendar record declares, in a scratch copy"
     db_tamper changed-attendance "counts: -u children: resource.calendar.attendance" "resource.calendar.attendance:$aid" \
       "UPDATE resource_calendar_attendance SET hour_to = hour_to + 1 WHERE id = $aid" || bad=$((bad + 1))
-  else echo "-- tamper 27-28: SKIP, -u loaded no mrp.mrp_workcenter_calendar"; fi
+    # the parent is no source id: lost with its children (the xmlid left dangling), no count sees it
+    echo "-- tamper 31: delete the calendar -u loaded (mrp.mrp_workcenter_calendar, id $cid) with its attendances, in a scratch copy"
+    db_tamper lost-pinned-calendar "counts: -u children: resource.calendar.attendance" \
+      "resource.calendar.attendance:missing:mrp.mrp_workcenter_calendar, the calendar -u loads, and its 5 attendances" \
+      "DELETE FROM resource_calendar_attendance WHERE calendar_id = $cid; DELETE FROM resource_calendar WHERE id = $cid" || bad=$((bad + 1))
+  else echo "-- tamper 27-28, 31: SKIP, -u loaded no mrp.mrp_workcenter_calendar"; fi
   IFS=$'\t' read -r cid uid <<< "$(psql_db mig -At -F $'\t' -c "SELECT c.id, u.user_id FROM calendar_calendar c
       JOIN calendar_user u ON u.calendar_id = c.id AND u.is_primary ORDER BY c.id LIMIT 1")"
   su=$(psql_db mig -At -c "SELECT id FROM res_users WHERE share AND NOT EXISTS (SELECT 1 FROM calendar_user c WHERE c.user_id = res_users.id) ORDER BY id LIMIT 1")

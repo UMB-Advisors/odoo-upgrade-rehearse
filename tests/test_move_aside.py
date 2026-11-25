@@ -109,6 +109,21 @@ class MoveAside(unittest.TestCase):
             move_aside.aside(link, NAME)
         self.assertTrue(os.path.exists(self.path()))
 
+    def test_a_fifo_at_the_name_is_refused_without_blocking(self):
+        # a blocking open of a FIFO with no writer never returns, so the proof would hang before fstat refuses it
+        # Run in a child with a deadline: the old open hangs and is killed, the new one refuses at once.
+        import subprocess
+        os.makedirs(os.path.dirname(self.path()), exist_ok=True)
+        os.mkfifo(self.path())
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "move_aside.py")
+        try:
+            r = subprocess.run([sys.executable, "-I", script, "aside", self.root, NAME], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("move_aside blocked on a FIFO")
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("not a regular file", r.stderr)
+        self.assertTrue(os.path.exists(self.path()))
+
     def test_a_name_outside_odoos_form_is_refused(self):
         for bad in ("../outside.txt", "abc/0123", "ab/" + "G" * 40):
             with self.assertRaises(move_aside.Refused):
