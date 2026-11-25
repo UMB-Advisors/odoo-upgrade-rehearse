@@ -75,6 +75,12 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
 5. **Differences must be explained mechanically.** A gone or new id passes only if the upgrade log shows
    `-u` deleting or creating module data, or if an OpenUpgrade `removed_data.md` documents the deletion and
    that module's migration stage logged it. Anything else FAILs, and rows without an owner always FAIL.
+   The child rows `-u` makes through a parent that is not a `(res_model, res_id)` pair are derived exactly,
+   one `counts: -u children: ...` line per class, where a missing row and a surplus row both FAIL: tracking
+   values of `-u`'s own tracked writes (none on a message made before `mail_tracking` loads), the variants,
+   website_sale extra image and image files of a product template `-u` creates, the attendances a calendar
+   data record declares (pinned per xmlid in `U_CALENDAR_DATA`), and one primary calendar per internal user
+   from OpenUpgrade's calendar post-migration.
    Each explained difference is listed on an INFO line. Two exceptions, both from
    `tools/model_renames.tsv`, are reported as INFO without a row comparison: a model the target removes
    outright, and a model merged into a successor that already had rows (see "What it does not prove").

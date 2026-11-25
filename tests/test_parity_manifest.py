@@ -38,8 +38,7 @@ def unlink(model, ids):
     return f"2026-11-14 20:00:10,000 1 INFO mig odoo.models.unlink: User #1 deleted {model} records with IDs: {ids}\n"
 
 
-@unittest.skipUnless(DSN, "REHEARSE_TEST_PG not set (needs a throwaway PostgreSQL)")
-class TestManifestClassification(unittest.TestCase):
+class PgCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import psycopg2
@@ -88,6 +87,10 @@ class TestManifestClassification(unittest.TestCase):
     @staticmethod
     def info(results):
         return [r for r in results if r["status"] == "INFO"]
+
+
+@unittest.skipUnless(DSN, "REHEARSE_TEST_PG not set (needs a throwaway PostgreSQL)")
+class TestManifestClassification(PgCase):
 
     # ---- gone ids
     OWNED = "INSERT INTO ir_model_data (model, res_id, module, name, noupdate) VALUES ('x.thing', 1, 'mod', 'one', false);"
@@ -786,6 +789,312 @@ class TestRemovedFields(unittest.TestCase):
         # an OpenUpgrade scripts path and an analysis dir's upgrade_analysis/ are read alike; a NEW in one root
         # adds back a DEL of another, and a root that is None is ignored
         self.assertEqual(pv.removed_fields(None, root), want)
+
+
+@unittest.skipUnless(DSN, "REHEARSE_TEST_PG not set (needs a throwaway PostgreSQL)")
+class TestUChildren(PgCase):
+    """The child rows -u makes through a parent that is no (res_model, res_id) pair are explained
+    by an exact per-class derivation. Each class has a verdict line that FAILs on a row -u makes that is absent
+    (missing) and on a new row it does not make (surplus); a surplus row is also unexplained in the counts line."""
+    LABEL = "-u children: "
+
+    def run_u(self, src, dst, log="", counts=False):
+        s, d = self.db(src), self.db(dst)
+        run, ex = pv.Run(), self.explain(s, d, log)
+        if counts:
+            pv.check_counts(run, s, d, ex, {})
+        pv.check_u_children(run, ex)
+        return run.results
+
+    def verdict(self, res, label):
+        return self.line(res, self.LABEL + label)
+
+    def assertPass(self, res, label, n):
+        r = self.verdict(res, label)
+        self.assertEqual((r["status"], r["check"]), ("PASS", f"{self.LABEL}{label} equal what -u makes ({n} expected)"), res)
+
+    def assertFails(self, res, label, key):
+        r = self.verdict(res, label)
+        self.assertEqual(r["status"], "FAIL", res)
+        self.assertIn(key, r["data"]["unexplained"], res)
+
+    # ---- mail.tracking.value
+    TLOG = "2026-11-14 20:00:02,000 1 INFO mig odoo.modules.loading: Loading module mail_tracking (56/167)\n"
+    TRK = ("CREATE TABLE x_rec (id int PRIMARY KEY, qty int, state text, create_date timestamp);"
+           "INSERT INTO ir_model (model, transient) VALUES ('x.rec', false), ('mail.message', false), ('mail.tracking.value', false);"
+           "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('x.rec', 1, 'mod', 'rec1');"
+           "CREATE TABLE ir_model_fields (id int PRIMARY KEY, model text, name text, ttype text, store bool, translate text,"
+           " related text, relation text, tracking int);"
+           "INSERT INTO ir_model_fields VALUES (1, 'x.rec', 'qty', 'integer', true, NULL, NULL, NULL, 100),"
+           " (2, 'x.rec', 'state', 'selection', true, NULL, NULL, NULL, 100), (3, 'x.rec', 'note', 'char', true, NULL, NULL, NULL, NULL);"
+           "CREATE TABLE ir_model_fields_selection (id serial, field_id int, value text, name jsonb);"
+           "INSERT INTO ir_model_fields_selection (field_id, value, name) VALUES (2, 'a', '{\"en_US\": \"Alpha\"}'),"
+           " (2, 'b', '{\"en_US\": \"Beta\"}');"
+           "CREATE TABLE mail_message (id int PRIMARY KEY, model text, res_id int, author_id int, message_type text, create_date timestamp);"
+           "CREATE TABLE mail_tracking_value (id int PRIMARY KEY, mail_message_id int, field_id int, old_value_char text,"
+           " new_value_char text, old_value_text text, new_value_text text, old_value_integer int, new_value_integer int,"
+           " old_value_float float, new_value_float float, create_date timestamp);")
+    TSRC = TRK + f"INSERT INTO x_rec VALUES (1, 5, 'a', {OLD});"
+    TDST = TRK + f"INSERT INTO x_rec VALUES (1, 7, 'b', {OLD});"
+    NOVAL = "NULL, NULL, NULL, NULL"
+
+    def tv(self, i, msg, field, oc, nc, oi, ni, at=NEW):
+        q = lambda v: "NULL" if v is None else (f"'{v}'" if isinstance(v, str) else str(v))  # noqa: E731
+        return (f"INSERT INTO mail_tracking_value VALUES ({i}, {msg}, {field}, {q(oc)}, {q(nc)}, NULL, NULL, {q(oi)}, {q(ni)},"
+                f" NULL, NULL, {at});")
+
+    def message(self, i=100, at=NEW):
+        return f"INSERT INTO mail_message VALUES ({i}, 'x.rec', 1, NULL, 'tracking', {at});"
+
+    def tracked(self):
+        """the two values ir_access-style: qty 5 -> 7 and state Alpha -> Beta, on one tracking message of -u"""
+        return self.message() + self.tv(200, 100, 1, None, None, 5, 7) + self.tv(201, 100, 2, "Alpha", "Beta", None, None)
+
+    def track(self, dst_rows, src=None, dst=None, log=None):
+        return self.run_u(src or self.TSRC, (dst or self.TDST) + dst_rows, self.TLOG if log is None else log, counts=True)
+
+    def test_tracking_values_equal_what_a_tracked_write_by_u_makes(self):
+        res = self.track(self.tracked())
+        self.assertPass(res, "mail.tracking.value", 2)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)  # the counts line consumes the explanation
+
+    def test_a_tracking_value_that_u_should_have_made_is_missing(self):
+        # state a -> b changed and qty 5 -> 7 changed, but only the qty value exists: the state value is absent
+        res = self.track(self.message() + self.tv(200, 100, 1, None, None, 5, 7))
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:missing:x.rec 1 state changed without a tracked write")
+
+    def test_a_tracking_message_made_after_mail_tracking_loaded_needs_a_value(self):
+        res = self.track(self.message())
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:missing:message 100 has no value")
+
+    def test_a_tracking_message_made_before_mail_tracking_loaded_has_no_value_and_takes_none(self):
+        early = "'2026-11-14 20:00:01'"
+        res = self.track(self.message(at=early) + self.tv(200, 100, 1, None, None, 5, 7, at=early),
+                         src=self.TSRC.replace("5, 'a'", "7, 'a'"), dst=self.TDST.replace("7, 'b'", "7, 'a'"))
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:200")  # the field is not accepted yet: no -u value
+        res = self.track(self.message(at=early), src=self.TSRC.replace("5, 'a'", "7, 'a'"), dst=self.TDST.replace("7, 'b'", "7, 'a'"))
+        self.assertPass(res, "mail.tracking.value", 0)
+
+    def test_a_forged_tracking_value_is_surplus(self):
+        for name, extra, key in (
+                ("a duplicate of a field on the message", self.tv(202, 100, 1, None, None, 5, 7), "mail.tracking.value:202"),
+                ("a first old value the source never had", None, "mail.tracking.value:200"),
+                ("a field that is not tracked", self.tv(202, 100, 3, "x", "y", None, None), "mail.tracking.value:202"),
+                ("a value on a message of no record", self.tv(202, 101, 1, None, None, 5, 7), "mail.tracking.value:202")):
+            rows = self.message() + (self.tv(200, 100, 1, None, None, 6, 7) if extra is None else self.tv(200, 100, 1, None, None, 5, 7)) \
+                + self.tv(201, 100, 2, "Alpha", "Beta", None, None) + (extra or "")
+            if "no record" in name:
+                rows += f"INSERT INTO mail_message VALUES (101, 'x.rec', 77, NULL, 'tracking', {NEW});"
+            res = self.track(rows)
+            self.assertFails(res, "mail.tracking.value", key)
+            self.assertIn(key.split(":")[1], self.line(res, "rows per model")["detail"], (name, res))
+
+    def test_a_tracking_value_that_ends_off_the_target_value_is_surplus(self):
+        # the write says 5 -> 9 but the record holds 7
+        res = self.track(self.message() + self.tv(200, 100, 1, None, None, 5, 9) + self.tv(201, 100, 2, "Alpha", "Beta", None, None))
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:200")
+
+    def test_two_writes_chain_from_the_source_to_the_target(self):
+        rows = (self.message(100) + self.message(101) + self.tv(200, 100, 1, None, None, 5, 6) + self.tv(201, 101, 1, None, None, 6, 7)
+                + self.tv(202, 100, 2, "Alpha", "Beta", None, None))
+        self.assertPass(self.track(rows), "mail.tracking.value", 3)
+        rows = (self.message(100) + self.message(101) + self.tv(200, 100, 1, None, None, 5, 6) + self.tv(201, 101, 1, None, None, 8, 7)
+                + self.tv(202, 100, 2, "Alpha", "Beta", None, None))
+        self.assertFails(self.track(rows), "mail.tracking.value", "mail.tracking.value:201")  # 6 -> 8 breaks
+
+    def test_a_record_u_created_has_no_source_value_and_a_neutralized_field_ends_reset(self):
+        # x.rec 1 is new on the target: the first old value is not anchored, the last new must be the target's (qty 7)
+        res = self.track(self.message() + self.tv(200, 100, 1, None, None, 3, 7) + self.tv(201, 100, 2, "Alpha", "Beta", None, None),
+                         src=self.TSRC.replace("INSERT INTO x_rec VALUES (1, 5, 'a'", "INSERT INTO x_rec VALUES (2, 5, 'a'"))
+        self.assertPass(res, "mail.tracking.value", 2)
+        # a boolean `active` that -u switched on and neutralize-copy.sql switched off again ends on the reset value, for the
+        # models it resets (ir.cron); any other model's field must end on the value written
+        def flag(model):
+            table = model.replace(".", "_")
+            return (f"CREATE TABLE {table} (id int PRIMARY KEY, active bool, create_date timestamp);"
+                    f"INSERT INTO ir_model (model, transient) VALUES ('{model}', false);"
+                    f"INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('{model}', 4, 'mod', 'c4');"
+                    f"INSERT INTO ir_model_fields VALUES (9, '{model}', 'active', 'boolean', true, NULL, NULL, NULL, 100);"
+                    f"INSERT INTO {table} VALUES (4, false, {OLD});")
+        for model, status in (("ir.cron", "PASS"), ("x.flag", "FAIL")):
+            msg = f"INSERT INTO mail_message VALUES (110, '{model}', 4, NULL, 'tracking', {NEW});" + self.tv(210, 110, 9, None, None, 0, 1)
+            res = self.run_u(self.TSRC + flag(model), self.TDST + flag(model) + self.tracked() + msg, self.TLOG)
+            self.assertEqual(self.verdict(res, "mail.tracking.value")["status"], status, (model, res))
+
+    # ---- product.product, product.image and the image files
+    PRD = ("INSERT INTO ir_module_module (name, state) VALUES ('website_sale', 'installed');"
+           "INSERT INTO ir_model (model, transient) VALUES ('product.template', false), ('product.product', false),"
+           " ('product.image', false), ('ir.attachment', false);"
+           "CREATE TABLE product_template (id int PRIMARY KEY, name jsonb, create_date timestamp);"
+           "CREATE TABLE product_product (id int PRIMARY KEY, product_tmpl_id int REFERENCES product_template ON DELETE CASCADE,"
+           " combination_indices text, create_date timestamp);"
+           "CREATE TABLE product_attribute (id int PRIMARY KEY, create_variant text);"
+           "CREATE TABLE product_template_attribute_line (id int PRIMARY KEY, product_tmpl_id int, attribute_id int, active bool);"
+           "CREATE TABLE product_template_attribute_value (id int PRIMARY KEY, attribute_line_id int, ptav_active bool);"
+           "CREATE TABLE product_image (id int PRIMARY KEY, product_tmpl_id int, name varchar, sequence int, create_date timestamp);"
+           "CREATE TABLE ir_attachment (id int PRIMARY KEY, res_model text, res_id int, res_field text, checksum text,"
+           " create_date timestamp);")
+    FIELDS = ("image_1920", "image_1024", "image_512", "image_256", "image_128")
+    PSRC = PRD + (f"INSERT INTO product_template VALUES (1, '{{\"en_US\": \"Old\"}}', {OLD});"
+                  f"INSERT INTO product_product VALUES (10, 1, '', {OLD});")
+    PDST = PSRC + ("INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('product.template', 9, 'mod', 'donation');"
+                   f"INSERT INTO product_template VALUES (9, '{{\"en_US\": \"Donation\"}}', {NEW});")
+
+    def tmpl_files(self, tid=9, first=50):
+        return "".join(f"INSERT INTO ir_attachment VALUES ({first + i}, 'product.template', {tid}, '{f}', 'sha-{f}', {NEW});"
+                       for i, f in enumerate(self.FIELDS))
+
+    def image(self, name="Donation", seq=-1, iid=1, tid=9, files=None):
+        files = self.FIELDS if files is None else files
+        return (f"INSERT INTO product_image VALUES ({iid}, {tid}, '{name}', {seq}, {NEW});"
+                + "".join(f"INSERT INTO ir_attachment VALUES ({60 + 10 * iid + i}, 'product.image', {iid}, '{f}', 'sha-{f}', {NEW});"
+                          for i, f in enumerate(files)))
+
+    def variant(self, vid=90, tid=9, comb=""):
+        return f"INSERT INTO product_product VALUES ({vid}, {tid}, '{comb}', {NEW});"
+
+    def prod(self, rows):
+        return self.run_u(self.PSRC, self.PDST + self.tmpl_files() + rows, counts=True)
+
+    PL = "product.product, product.image and the image files"
+
+    def test_the_variant_image_and_files_u_makes_for_a_new_template_are_exact(self):
+        res = self.prod(self.variant() + self.image())
+        self.assertPass(res, self.PL, 7)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+
+    def test_a_variant_image_or_file_u_should_have_made_is_missing(self):
+        self.assertFails(self.prod(self.image()), self.PL, "product.product:missing:template 9 variant (no attribute)")
+        self.assertFails(self.prod(self.variant()), self.PL, "product.image:missing:template 9 extra image 'Donation'")
+        self.assertFails(self.prod(self.variant() + self.image(files=self.FIELDS[:4])), self.PL,
+                         "ir.attachment:missing:product.image 1 image_128")
+
+    def test_an_extra_variant_image_or_file_is_surplus(self):
+        self.assertFails(self.prod(self.variant() + self.variant(91) + self.image()), self.PL, "product.product:91")
+        self.assertFails(self.prod(self.variant() + self.image() + self.image(iid=2)), self.PL, "product.image:2")
+        self.assertFails(self.prod(self.variant() + self.image(files=self.FIELDS + ("image_1920",))), self.PL, "ir.attachment:75")
+        self.assertFails(self.prod(self.variant() + self.image(name="Other")), self.PL, "product.image:1")
+        self.assertFails(self.prod(self.variant() + self.image(seq=0)), self.PL, "product.image:1")
+        # a variant a template -u did not create (template 1 pre-existed) is not -u's
+        self.assertFails(self.prod(self.variant() + self.image() + self.variant(92, tid=1, comb="7")), self.PL, "product.product:92")
+
+    def test_a_file_that_is_not_the_templates_own_file_is_surplus(self):
+        res = self.prod(self.variant() + self.image()
+                        + "UPDATE ir_attachment SET checksum = 'forged' WHERE res_model = 'product.image' AND res_field = 'image_512';")
+        self.assertFails(res, self.PL, "ir.attachment:72")
+        self.assertFails(res, self.PL, "ir.attachment:missing:product.image 1 image_512")
+
+    def test_variants_follow_the_templates_always_attribute_lines(self):
+        attrs = ("INSERT INTO product_attribute VALUES (1, 'always'), (2, 'dynamic');"
+                 "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true), (2, 9, 2, true);"
+                 "INSERT INTO product_template_attribute_value VALUES (3, 1, true), (4, 1, true), (5, 1, false), (6, 2, true);")
+        res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="4") + self.image())
+        self.assertPass(res, self.PL, 8)  # two variants (the dynamic line makes none, the inactive value none), image, files
+        res = self.prod(attrs + self.variant(90, comb="3") + self.image())
+        self.assertFails(res, self.PL, "product.product:missing:template 9 variant 4")
+        res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="") + self.image())
+        self.assertFails(res, self.PL, "product.product:91")
+
+    def test_without_website_sale_no_extra_image_is_expected_or_taken(self):
+        res = self.run_u(self.PSRC, self.PDST + self.tmpl_files() + self.variant() + self.image()
+                         + "UPDATE ir_module_module SET state = 'uninstalled' WHERE name = 'website_sale';")
+        self.assertFails(res, self.PL, "product.image:1")
+
+    # ---- resource.calendar.attendance
+    CAL = ("INSERT INTO ir_module_module (name, state) VALUES ('mrp', 'installed');"
+           "INSERT INTO ir_model (model, transient) VALUES ('resource.calendar', false), ('resource.calendar.attendance', false);"
+           "CREATE TABLE resource_calendar (id int PRIMARY KEY, name text, create_date timestamp);"
+           "CREATE TABLE resource_calendar_attendance (id int PRIMARY KEY, calendar_id int REFERENCES resource_calendar ON DELETE CASCADE,"
+           " dayofweek text, hour_from float, hour_to float, duration_hours float, create_date timestamp);"
+           f"INSERT INTO resource_calendar VALUES (1, 'Old', {OLD});"
+           f"INSERT INTO resource_calendar_attendance VALUES (1, 1, '0', 8, 12, 4, {OLD});")
+
+    def work(self, name="mrp_workcenter_calendar", days=range(5), to=16):
+        return (f"INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('resource.calendar', 3, 'mrp', '{name}');"
+                f"INSERT INTO resource_calendar VALUES (3, 'Work Center 40 hours/week', {NEW});"
+                + "".join(f"INSERT INTO resource_calendar_attendance VALUES ({31 + d}, 3, '{d}', 8, {to}, 8, {NEW});" for d in days))
+
+    AL = "resource.calendar.attendance"
+
+    def test_the_attendances_of_the_calendar_u_loaded_are_the_ones_its_data_declares(self):
+        res = self.run_u(self.CAL, self.CAL + self.work(), counts=True)
+        self.assertPass(res, self.AL, 5)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+
+    def test_an_attendance_the_data_declares_but_is_absent_fails(self):
+        res = self.run_u(self.CAL, self.CAL + self.work(days=range(4)))
+        self.assertFails(res, self.AL, "resource.calendar.attendance:missing:calendar 3 4 8.0-16.0")
+
+    def test_an_attendance_the_data_does_not_declare_fails(self):
+        self.assertFails(self.run_u(self.CAL, self.CAL + self.work(days=range(6))), self.AL, "resource.calendar.attendance:36")
+        res = self.run_u(self.CAL, self.CAL + self.work(to=17))
+        self.assertFails(res, self.AL, "resource.calendar.attendance:31")
+        self.assertFails(res, self.AL, "resource.calendar.attendance:missing:calendar 3 0 8.0-16.0")
+        # a calendar -u made that this verifier has no data pinned for: its attendances are nobody's
+        self.assertFails(self.run_u(self.CAL, self.CAL + self.work(name="another_calendar")), self.AL, "resource.calendar.attendance:31")
+
+    # ---- calendar.calendar and calendar.user
+    CALLOG = "2026-11-14 20:00:03,000 1 INFO mig odoo.modules.migration: module calendar: Running upgrade [20.0.1.1>] post-migration\n"
+    USERS = ("INSERT INTO res_users VALUES (2, 20, false, NULL), (3, 30, false, NULL), (4, 40, true, NULL);")
+    CALSRC = ("CREATE TABLE res_users (id int PRIMARY KEY, partner_id int, share bool, primary_calendar_id int);" + USERS)
+    CALDST = ("CREATE TABLE res_partner (id int PRIMARY KEY, name text);"
+              "INSERT INTO res_partner VALUES (20, 'Ann'), (30, 'Bob'), (40, 'Portal');"
+              "CREATE TABLE res_users (id int PRIMARY KEY, partner_id int, share bool, primary_calendar_id int);"
+              "CREATE TABLE res_users_settings (id serial, user_id int, calendar_default_privacy text);"
+              "INSERT INTO res_users_settings (user_id, calendar_default_privacy) VALUES (3, 'private'), (2, 'bogus');"
+              "CREATE TABLE ir_config_parameter (id serial, key text, value text);"
+              "INSERT INTO ir_config_parameter (key, value) VALUES ('calendar.default_privacy', 'public');"
+              "INSERT INTO ir_model (model, transient) VALUES ('calendar.calendar', false), ('calendar.user', false);"
+              "CREATE TABLE calendar_calendar (id int PRIMARY KEY, name text, calendar_default_privacy text, create_date timestamp);"
+              "CREATE TABLE calendar_user (id int PRIMARY KEY, calendar_id int, user_id int, is_primary bool, access_role text,"
+              " is_filter_active bool, is_filter_checked bool, name text, create_date timestamp);")
+
+    def primary(self, cid, uid, name, privacy="public", role="owner", checked="true", users=True):
+        return (f"INSERT INTO calendar_calendar VALUES ({cid}, '{name}', '{privacy}', {NEW});"
+                f"INSERT INTO calendar_user VALUES ({cid}, {cid}, {uid}, true, '{role}', true, {checked}, '{name}', {NEW});"
+                + (f"UPDATE res_users SET primary_calendar_id = {cid} WHERE id = {uid};" if users else ""))
+
+    def cal(self, rows, log=None, src=None):
+        users = self.CALDST + self.USERS
+        return self.run_u(src or self.CALSRC, users + rows, self.CALLOG if log is None else log, counts=True)
+
+    CL = "calendar.calendar and calendar.user"
+    LEGIT = None
+
+    def legit(self):
+        return self.primary(1, 2, "Ann") + self.primary(2, 3, "Bob", "private")
+
+    def test_one_primary_calendar_per_eligible_internal_user_is_what_the_post_migration_makes(self):
+        res = self.cal(self.legit())
+        self.assertPass(res, self.CL, 4)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
+
+    def test_a_primary_calendar_that_the_post_migration_should_have_made_is_missing(self):
+        res = self.cal(self.primary(1, 2, "Ann"))
+        self.assertFails(res, self.CL, "calendar.calendar:missing:user 3 primary calendar")
+
+    def test_a_calendar_for_a_share_user_a_second_primary_or_a_wrong_row_fails(self):
+        for rows, key in (
+                (self.legit() + self.primary(3, 4, "Portal"), "calendar.calendar:3"),  # a portal user is not eligible
+                (self.legit() + "INSERT INTO calendar_user VALUES (9, 1, 3, false, 'user', true, true, 'Bob', " + NEW + ");",
+                 "calendar.user:9"),  # a second entry on a primary calendar
+                (self.primary(1, 2, "Ann", "private") + self.primary(2, 3, "Bob", "private"), "calendar.calendar:1"),  # privacy: public
+                (self.primary(1, 2, "Ann") + self.primary(2, 3, "Bob", "public"), "calendar.calendar:2"),  # privacy: private
+                (self.primary(1, 2, "Ann") + self.primary(2, 3, "Bobby", "private"), "calendar.calendar:2"),  # name
+                (self.primary(1, 2, "Ann") + self.primary(2, 3, "Bob", "private", role="user"), "calendar.user:2"),
+                (self.primary(1, 2, "Ann") + self.primary(2, 3, "Bob", "private", checked="false"), "calendar.user:2"),
+                (self.primary(1, 2, "Ann") + self.primary(2, 3, "Bob", "private", users=False), "calendar.calendar:2")):  # no pointer
+            res = self.cal(rows)
+            self.assertFails(res, self.CL, key)
+            self.assertEqual(self.line(res, "rows per model")["status"], "FAIL", (key, res))
+
+    def test_without_the_calendar_post_migration_stage_nothing_is_explained(self):
+        res = self.cal(self.legit(), log="")
+        self.assertFails(res, self.CL, "calendar.calendar:1")
+
+    def test_a_user_whose_share_differs_between_the_sides_explains_nothing(self):
+        src = self.CALSRC.replace("(4, 40, true, NULL)", "(4, 40, false, NULL)")
+        self.assertFails(self.cal(self.legit(), src=src), self.CL, "calendar.calendar:1")
 
 
 if __name__ == "__main__":

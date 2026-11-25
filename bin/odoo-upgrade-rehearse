@@ -77,7 +77,11 @@
 # 'Migrated from v19 (<custom ACL>)' row for another group (SKIP when the source has no custom ACL), tampers 18-20 the
 # shapes only an exact rebuild of ir_access() from the source catches (a read row and the write row under a rule's domain
 # merged into one unrestricted row; a create row from a rule no ACL grants create; a module ACL padded with a custom
-# one; each SKIPs without its source rows): each must be listed as unexplained.
+# one; each SKIPs without its source rows): each must be listed as unexplained. Tampers 21-30 guard the child rows -u
+# makes through a parent that is no (res_model, res_id) pair, each class derived exactly (a row it should have made, and
+# a row it does not make, FAIL the class's own line "counts: -u children: ..."): a tracking value deleted or planted
+# (21, 22), a variant deleted or planted (23, 24), an extra image's file deleted or planted (25, 26), an attendance of
+# the calendar -u loaded deleted or changed (27, 28), a primary calendar deleted or one planted for a share user (29, 30).
 # Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
 # longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
 # anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
@@ -508,7 +512,7 @@ db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no
   psql_db postgres -c "DROP DATABASE IF EXISTS proof"
   return $ok
 }
-manifest_tampers() {  # tampers 10-12 and 15-17: what the id explanations cover must not hide a real loss or addition
+manifest_tampers() {  # tampers 10-12 and 15-30: what the id explanations cover must not hide a real loss or addition
   local bad=0 pid aid c m f cid rid v t nid aname mmodel gid xg mid ur uu rname rmodel rgid aname2 pname pmodel pgid caname
   pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
       SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
@@ -651,6 +655,76 @@ manifest_tampers() {  # tampers 10-12 and 15-17: what the id explanations cover 
           true, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')" || bad=$((bad + 1))
     else echo "-- tamper 20: SKIP, no module ACL beside a custom ACL on one model"; fi
   fi
+  # tampers 21-30: the child rows -u makes through a parent that is no (res_model, res_id) pair are derived exactly
+  # (mail.tracking.value, product variants, images and files, calendar attendances, primary calendars), so a row -u should
+  # have made and a row it does not make each FAIL the class's own line. A copy without the module SKIPs the pair: no proof there
+  local smax pmax tid2 vid2 amax cmax uid su n2 iid
+  smax=$(psql_db src -At -c "SELECT coalesce(max(id), 0) FROM mail_tracking_value")
+  IFS=$'\t' read -r mid tid2 < <(psql_db mig -At -F $'\t' -c "SELECT mail_message_id, min(id) FROM mail_tracking_value WHERE id > $smax
+      GROUP BY 1 HAVING count(*) = 1 ORDER BY 1 LIMIT 1")
+  if [ -n "$mid" ]; then
+    echo "-- tamper 21: delete tracking value $tid2, the only value of -u's tracking message $mid, in a scratch copy"
+    db_tamper missing-tracking-value "counts: -u children: mail.tracking.value" "mail.tracking.value:missing:message $mid has no value" \
+      "DELETE FROM mail_tracking_value WHERE id = $tid2" || bad=$((bad + 1))
+    nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM mail_tracking_value")
+    echo "-- tamper 22: add tracking value $nid, a copy of -u's value $tid2 (same message, same field), in a scratch copy"
+    db_tamper planted-tracking-value "counts: -u children: mail.tracking.value" "mail.tracking.value:$nid" "CREATE TEMP TABLE planted AS
+        SELECT * FROM mail_tracking_value WHERE id = $tid2; UPDATE planted SET id = $nid; INSERT INTO mail_tracking_value SELECT * FROM planted" || bad=$((bad + 1))
+  else echo "-- tamper 21-22: SKIP, no tracking message of -u with exactly one value"; fi
+  pmax=$(psql_db src -At -c "SELECT coalesce(max(id), 0) FROM product_product")
+  IFS=$'\t' read -r vid2 tid2 < <(psql_db mig -At -F $'\t' -c "SELECT p.id, p.product_tmpl_id FROM product_product p
+      JOIN ir_model_data d ON d.model = 'product.template' AND d.res_id = p.product_tmpl_id
+      WHERE p.id > $pmax AND NOT EXISTS (SELECT 1 FROM product_template_attribute_line l WHERE l.product_tmpl_id = p.product_tmpl_id)
+      ORDER BY p.id LIMIT 1")
+  if [ -n "$vid2" ]; then
+    echo "-- tamper 23: delete variant $vid2, the one -u made for its new template $tid2, in a scratch copy"
+    db_tamper missing-variant "counts: -u children: product.product" "product.product:missing:template $tid2 variant (no attribute)" \
+      "DELETE FROM product_product WHERE id = $vid2" || bad=$((bad + 1))
+    nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM product_product")
+    echo "-- tamper 24: add inactive variant $nid, a copy of -u's variant $vid2, in a scratch copy"
+    db_tamper planted-variant "counts: -u children: product.product" "product.product:$nid" "CREATE TEMP TABLE planted AS
+        SELECT * FROM product_product WHERE id = $vid2; UPDATE planted SET id = $nid, active = false; INSERT INTO product_product SELECT * FROM planted" || bad=$((bad + 1))
+  else echo "-- tamper 23-24: SKIP, -u made no variant for a new template without attribute lines"; fi
+  iid=$(psql_db mig -At -c "SELECT min(i.id) FROM product_image i WHERE i.id > $(psql_db src -At -c "SELECT coalesce(max(id), 0) FROM product_image")
+      AND EXISTS (SELECT 1 FROM ir_attachment a WHERE a.res_model = 'product.image' AND a.res_id = i.id AND a.res_field = 'image_128')")
+  if [ -n "$iid" ]; then
+    echo "-- tamper 25: delete the image_128 file of -u's extra image $iid, in a scratch copy"
+    db_tamper missing-image-file "counts: -u children: product.product" "ir.attachment:missing:product.image $iid image_128" \
+      "DELETE FROM ir_attachment WHERE res_model = 'product.image' AND res_id = $iid AND res_field = 'image_128'" || bad=$((bad + 1))
+    nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM ir_attachment")
+    echo "-- tamper 26: add file $nid, a copy of the image_128 file of -u's extra image $iid, in a scratch copy"
+    db_tamper planted-image-file "counts: -u children: product.product" "ir.attachment:$nid" "CREATE TEMP TABLE planted AS
+        SELECT * FROM ir_attachment WHERE res_model = 'product.image' AND res_id = $iid AND res_field = 'image_128';
+        UPDATE planted SET id = $nid; INSERT INTO ir_attachment SELECT * FROM planted" || bad=$((bad + 1))
+  else echo "-- tamper 25-26: SKIP, -u made no extra image with an image_128 file"; fi
+  amax=$(psql_db src -At -c "SELECT coalesce(max(id), 0) FROM resource_calendar_attendance")
+  IFS=$'\t' read -r aid cid c <<< "$(psql_db mig -At -F $'\t' -c "SELECT a.id, a.calendar_id, a.dayofweek FROM resource_calendar_attendance a
+      JOIN ir_model_data d ON d.model = 'resource.calendar' AND d.res_id = a.calendar_id AND d.module = 'mrp' AND d.name = 'mrp_workcenter_calendar'
+      WHERE a.id > $amax ORDER BY a.id LIMIT 1")"
+  if [ -n "$aid" ]; then
+    echo "-- tamper 27: delete attendance $aid of the calendar -u loaded (mrp.mrp_workcenter_calendar), in a scratch copy"
+    db_tamper missing-attendance "counts: -u children: resource.calendar.attendance" "resource.calendar.attendance:missing:calendar $cid $c 8.0-16.0" \
+      "DELETE FROM resource_calendar_attendance WHERE id = $aid" || bad=$((bad + 1))
+    echo "-- tamper 28: end attendance $aid an hour later than the calendar record declares, in a scratch copy"
+    db_tamper changed-attendance "counts: -u children: resource.calendar.attendance" "resource.calendar.attendance:$aid" \
+      "UPDATE resource_calendar_attendance SET hour_to = hour_to + 1 WHERE id = $aid" || bad=$((bad + 1))
+  else echo "-- tamper 27-28: SKIP, -u loaded no mrp.mrp_workcenter_calendar"; fi
+  IFS=$'\t' read -r cid uid <<< "$(psql_db mig -At -F $'\t' -c "SELECT c.id, u.user_id FROM calendar_calendar c
+      JOIN calendar_user u ON u.calendar_id = c.id AND u.is_primary ORDER BY c.id LIMIT 1")"
+  su=$(psql_db mig -At -c "SELECT id FROM res_users WHERE share AND NOT EXISTS (SELECT 1 FROM calendar_user c WHERE c.user_id = res_users.id) ORDER BY id LIMIT 1")
+  if [ -n "$cid" ]; then
+    echo "-- tamper 29: delete primary calendar $cid of internal user $uid (its calendar.user too), in a scratch copy"
+    db_tamper missing-primary-calendar "counts: -u children: calendar.calendar" "calendar.calendar:missing:user $uid primary calendar" \
+      "DELETE FROM calendar_user WHERE calendar_id = $cid; DELETE FROM calendar_calendar WHERE id = $cid" || bad=$((bad + 1))
+    if [ -n "$su" ]; then
+      nid=$(psql_db mig -At -c "SELECT max(id) + 1 FROM calendar_calendar"); n2=$(psql_db mig -At -c "SELECT max(id) + 1 FROM calendar_user")
+      echo "-- tamper 30: add primary calendar $nid for share user $su, a copy of calendar $cid, in a scratch copy"
+      db_tamper calendar-for-share-user "counts: -u children: calendar.calendar" "calendar.calendar:$nid" "CREATE TEMP TABLE pc AS
+          SELECT * FROM calendar_calendar WHERE id = $cid; UPDATE pc SET id = $nid; INSERT INTO calendar_calendar SELECT * FROM pc;
+          CREATE TEMP TABLE pu AS SELECT * FROM calendar_user WHERE calendar_id = $cid AND is_primary;
+          UPDATE pu SET id = $n2, calendar_id = $nid, user_id = $su; INSERT INTO calendar_user SELECT * FROM pu" || bad=$((bad + 1))
+    else echo "-- tamper 30: SKIP, no share user without a calendar"; fi
+  else echo "-- tamper 29-30: SKIP, calendar post-migration made no primary calendar"; fi
   echo "manifest tampers not FAILing as required: $bad"
   return $bad
 }

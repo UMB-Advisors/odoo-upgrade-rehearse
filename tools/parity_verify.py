@@ -209,9 +209,28 @@ LOG_SPLIT = re.compile(r"^\s*INSERT INTO payment_method \(id, provider_id,")
 # named after the 19 rows it came from
 LOG_BASE_END = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ \d+ INFO \S+ odoo\.modules\.migration: "
                          r"module base: Running upgrade \[\$?20\.0\.[\d.]+\] end-migration\s*$")
+# the types a tracking value can be compared for, and the column each stores its old/new value in (mail.tracking.value
+# `_create_tracking_values`: a selection is stored as its label, a many2one as its id plus a name, a boolean as 0/1)
+TRACKED_COLS = {"char": "char", "selection": "char", "text": "text", "integer": "integer", "boolean": "integer",
+                "many2one": "integer", "float": "float", "monetary": "float"}
+# a tracked field whose value sql/neutralize-copy.sql resets after -u (lines 10, 13, 16, 24, 55): -u may set it, the copy
+# then holds this
+NEUTRALIZED = {("ir.cron", "active"): False, ("ir.mail_server", "active"): False, ("fetchmail.server", "active"): False,
+               ("base.automation", "active"): False, ("payment.provider", "state"): "disabled"}
+# the attendances a resource.calendar data record -u loads declares (the 20.0 image, addons/mrp/data/mrp_data.xml:77-92:
+# five Command.create rows, Monday to Friday, hour_from 8, hour_to 16, duration_hours 8): (module, xmlid) -> [(dayofweek,
+# hour_from, hour_to, duration_hours)]. A new calendar -u loads that is not here has its attendances unexplained.
+U_CALENDAR_DATA = {("mrp", "mrp_workcenter_calendar"): [(str(d), 8, 16, 8) for d in range(5)]}
+# the migration stage that makes every internal user's primary calendar (OpenUpgrade calendar/20.0.1.1/post-migration.py)
+# mail_tracking (20.0: "Discuss Tracking", made by an OpenUpgrade rename of tracking out of mail) adds tracking_value_ids to what
+# mail.thread._message_create accepts: a tracking message made before it loads has no value
+LOG_TRACKING_LOAD = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) \d+ INFO \S+ odoo\.modules\.loading: Loading module mail_tracking \(")
+LOG_CAL_POST = re.compile(r"odoo\.modules\.migration: module calendar: Running upgrade \[20\.0\.1\.1>\] post-migration\s*$")
 MIGRATED_ACCESS = re.compile(r"^Migrated from v19 \((.+)\)$")
 # OpenUpgrade's custom_record(): no xmlid, or only one of these modules'
 CUSTOM_XMLID_MODULES = ("__export__", "__custom__", "studio_customization")
+U_CHILD_MODELS = {"mail.tracking.value", "product.product", "product.image", "resource.calendar.attendance",
+                  "calendar.calendar", "calendar.user"}
 REF_PAIRS = {"ir.attachment": ("res_model", "res_id"), "mail.message": ("model", "res_id"),
              "mail.followers": ("res_model", "res_id")}
 
@@ -312,7 +331,8 @@ class Explain:
         self.where, self.pred, self.split_rows, self.split_line, self.split_of = {}, {}, 0, None, {}
         self.staged = {}  # (module, table) -> {"ids": ids deleted by id, "rows": predicate rows, "line": first line}
         self.regular = None  # (line, rows, group_user_regular, group_user, group_system ids) of the logged insert
-        regular_hits, base13, self.base_end = [], False, None
+        regular_hits, base13, self.base_end, self.cal_post = [], False, None, None
+        self.tracking_from = None  # when -u loaded mail_tracking (log time), None if the log does not show it
         lines = []
         if log and os.path.isfile(log):
             with open(log, errors="replace") as f:
@@ -327,6 +347,8 @@ class Explain:
                     stage, base13 = f"{m.group(1)} {m.group(2)}", bool(LOG_BASE13_POST.search(line))
                     if self.base_end is None and LOG_BASE_END.search(line):
                         self.base_end = n
+                    if self.cal_post is None and LOG_CAL_POST.search(line):
+                        self.cal_post = n
                 m = LOG_RUNNING.search(line)
                 if m and base13:
                     sql = []
@@ -359,6 +381,9 @@ class Explain:
                     if m.group(1) and n < len(lines) and LOG_SPLIT.match(lines[n]):
                         self.split_rows += rows
                         self.split_line = self.split_line or n
+                m = LOG_TRACKING_LOAD.match(line)
+                if m and self.tracking_from is None:
+                    self.tracking_from = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S,%f")
                 if self.start is None and LOG_TS.match(line):
                     self.start = datetime.datetime.strptime(LOG_TS.match(line).group(1), "%Y-%m-%d %H:%M:%S")
                 m = LOG_UNLINK.search(line)
@@ -388,6 +413,7 @@ class Explain:
         self.ids, self.rows, self.fks, self.memo_gone, self.memo_new, self.tmodel = {}, {}, {}, {}, {}, {}
         self.refs = {}  # (side, family, id) -> (model, id) of the reference pair (res_model/res_id) the row hangs off, or None
         self.access_state = None  # see _access_state()
+        self.u_state = None  # see _u_state()
         self.docs, self.doc_errors, self.doc_why, self.doc_used = removed_data or [], [], {}, {}
         self.doc_sets = {}  # doc path -> {set name: ids}, as computed for this database pair
         self._documented()
@@ -768,6 +794,336 @@ class Explain:
         st = self._access_state()
         return st[1].get(rid) if st else None
 
+    # ---- the rows -u makes through a parent that is not a (res_model, res_id) pair.
+    # Each class is derived from what -u created and compared exactly: a row it does not make stays unexplained, and a
+    # row it makes that is absent is a line of its own (check_u_children). A cascade foreign key is still no owner.
+    def _u_state(self):
+        """-> {"why": {(model, id): reason}, "lines": [(label, rows expected, [missing], [surplus keys])]}, computed once"""
+        if self.u_state is None:
+            self.u_state = {"why": {}, "lines": []}
+            for fn in (self._u_tracking, self._u_variants, self._u_attendances, self._u_calendars):
+                fn(self.u_state)
+        return self.u_state
+
+    def _u_why(self, model, rid):
+        return self._u_state()["why"].get((model, rid))
+
+    def _new_rows(self, table, cols):
+        """[(id, *COLS)] of the rows of TABLE on the target whose id the source lacks (a column the table lacks reads None)"""
+        if not table_exists(self.d, table):
+            return []
+        have = columns(self.d, table)
+        old = self.table_ids("src", table) or set()
+        sel = ", ".join(f'"{c}"' if c in have else "NULL" for c in cols)
+        return [r for r in q(self.d, f'SELECT id, {sel} FROM "{table}" ORDER BY id') if r[0] not in old]
+
+    def _in_u(self, created):
+        return self.start is not None and created is not None and created >= self.start
+
+    def _u_templates(self):
+        """product.template ids -u created: a module's xmlid on a row the source lacks, made after -u started"""
+        return [r[0] for r in self._new_rows("product_template", ["create_date"])
+                if self._in_u(r[1]) and self.owner("dst", "product.template", r[0])]
+
+    def _fmeta(self, model, name):
+        """(ttype, stored, translated, related, relation) of the target's field, or None"""
+        key = ("fmeta", model, name)
+        if key not in self.ids:
+            r = q(self.d, "SELECT ttype, store, COALESCE(translate, '') <> '', related, relation FROM ir_model_fields "
+                          "WHERE model = %s AND name = %s", (model, name))
+            self.ids[key] = r[0] if r else None
+        return self.ids[key]
+
+    @staticmethod
+    def _norm(ttype, v):
+        if ttype == "boolean":
+            return bool(v)
+        if ttype == "integer":
+            return int(v or 0)
+        if ttype in ("float", "monetary"):
+            return round(float(v or 0), 6)
+        return v or None
+
+    def _fval(self, side, model, rid, name, depth=0):
+        """the normalized value of field NAME of record RID on SIDE (empty is None; bool, int, float, str, a many2one's
+        id, a selection's key, a translated char's en_US text). A field the table lacks is empty; a non-stored related
+        field is followed through stored many2one hops. KeyError: a field this cannot read."""
+        meta = self._fmeta(model, name)
+        if meta is None or meta[0] not in TRACKED_COLS or depth > 3:
+            raise KeyError(f"{model}.{name}")
+        ttype, stored, translated, related, _rel = meta
+        cr = self.cr[side]
+        table = self.tab(side, model)
+        if related and not stored:
+            hop, _, rest = related.partition(".")
+            hmeta = self._fmeta(model, hop) if rest else None
+            if not hmeta or hmeta[0] != "many2one" or not hmeta[1]:
+                raise KeyError(f"{model}.{name}")
+            if hop not in columns(cr, table):
+                return None
+            row = q(cr, f'SELECT "{hop}" FROM "{table}" WHERE id = %s', (rid,))
+            return self._fval(side, hmeta[4], row[0][0], rest, depth + 1) if row and row[0][0] else None
+        if not stored:
+            raise KeyError(f"{model}.{name}")
+        v = None
+        if name in columns(cr, table):
+            row = q(cr, f'SELECT "{name}"{"->>%s" if translated else ""} FROM "{table}" WHERE id = %s',
+                    (("en_US",) if translated else ()) + (rid,))
+            v = row[0][0] if row else None
+        return self._norm(ttype, v)
+
+    def _u_tracking(self, st):
+        """mail.tracking.value. -u's ORM writes of module data post one tracking message per write, with one value per
+        tracked field the write changed. A new value is made by -u when
+          - its message is new, a tracking message made after -u started and explained as a message about a module
+            record, and its field is a tracked field of that record's model that this can read;
+          - for one record and field the values chain in id order: one value per message, old differs from new, each
+            old is the previous new; the first old is the source's value (empty for a field the source lacks) when the
+            record exists on the source; the last new is the target's value, or, for a field neutralize-copy.sql resets
+            after -u (NEUTRALIZED), the reset value.
+        Absent rows: a new tracking message with no value; a tracked field of a record -u posted a tracking message for
+        that differs between source and target, with no value. A record -u itself created has no source value to
+        differ from. A tracked field that -u changed through SQL alone, on a record it also wrote through the ORM,
+        shows as absent: it fails closed."""
+        if not all(table_exists(self.d, t) for t in ("mail_tracking_value", "mail_message", "ir_model_fields")):
+            return
+        sufs = ("char", "text", "integer", "float")
+        rows = self._new_rows("mail_tracking_value", ["mail_message_id", "field_id", "create_date"]
+                              + [f"{p}_value_{c}" for p in ("old", "new") for c in sufs])
+        msgs = {r[0]: r[1:] for r in self._new_rows("mail_message", ["model", "res_id", "message_type", "create_date"])}
+        fields = {r[0]: r[1:] for r in q(self.d, "SELECT id, model, name, ttype, tracking IS NOT NULL FROM ir_model_fields")}
+        tracked_fields = collections.defaultdict(list)  # model -> the tracked fields whose values this can read
+        for fm, fname, ttype, tracked in fields.values():
+            if tracked and ttype in TRACKED_COLS:
+                tracked_fields[fm].append(fname)
+        tracking_msgs = {m for m, v in msgs.items() if v[2] == "tracking" and self._in_u(v[3])}
+        # a message made before mail_tracking loaded cannot carry a value (the field is not accepted yet): no value is expected
+        # for it and one there is no write of -u's; a message made after must carry one
+        early = {m for m in tracking_msgs if self.tracking_from is not None and msgs[m][3] < self.tracking_from}
+        surplus, why, bad = [], {}, set()
+        by = collections.defaultdict(list)  # (model, res_id, field) -> [(id, message, old values, new values, ttype)]
+        for r in rows:
+            f, m = fields.get(r[2]), msgs.get(r[1])
+            if (not f or not m or r[1] not in tracking_msgs or r[1] in early or not self._in_u(r[3]) or f[2] not in TRACKED_COLS or not f[3]
+                    or f[0] != m[0] or not m[1] or not self.new("mail.message", r[1])):
+                surplus.append(r[0])
+                continue
+            by[(m[0], m[1], f[1])].append((r[0], r[1], dict(zip(sufs, r[4:8])), dict(zip(sufs, r[8:12])), f[2]))
+        for (model, res, fname), chain in by.items():
+            ttype = chain[0][4]
+            col = TRACKED_COLS[ttype]
+            try:
+                shown = lambda v: v  # noqa: E731
+                if ttype == "selection":  # the value tracked is its label in the 20.0 selection (the key when it has none)
+                    labels = {r[1]: r[0] for r in q(self.d, """SELECT s.name->>'en_US', s.value FROM ir_model_fields_selection s
+                              JOIN ir_model_fields f ON f.id = s.field_id WHERE f.model = %s AND f.name = %s""", (model, fname))}
+                    shown = lambda v: labels.get(v, v) if v is not None else None  # noqa: E731
+                norm = lambda v: self._norm(ttype, v)  # noqa: E731
+                alive = self.alive("src", model, res)
+                prev = shown(self._fval("src", model, res, fname)) if alive else None
+                ok = len({c[1] for c in chain}) == len(chain)
+                for k, (tid, mid, old, new, _t) in enumerate(chain):
+                    o, n = norm(old[col]), norm(new[col])
+                    ok = ok and o != n and (o == prev if k or alive else True)
+                    prev = n
+                end = shown(self._fval("dst", model, res, fname))
+                reset = shown(NEUTRALIZED[(model, fname)]) if (model, fname) in NEUTRALIZED else prev
+                ok = ok and (prev == end or end == reset)
+            except KeyError:
+                ok = False
+            for c in chain:
+                if ok:
+                    why[("mail.tracking.value", c[0])] = (f"tracked write by -u on {model} {res}: {fname} "
+                                                          f"(chain from the source value to the target value)")
+                else:
+                    bad.add(c[0])
+        missing = [f"mail.tracking.value:missing:message {m} has no value" for m in sorted(tracking_msgs - early)
+                   if not any(c[1] == m for ch in by.values() for c in ch)]
+        for model, res in sorted({(msgs[m][0], msgs[m][1]) for m in tracking_msgs if self.new("mail.message", m)}):
+            if not self.alive("src", model, res):
+                continue
+            for fname in tracked_fields.get(model, ()):
+                if (model, res, fname) in by or (model, fname) in NEUTRALIZED:
+                    continue
+                try:
+                    if self._fval("src", model, res, fname) != self._fval("dst", model, res, fname):
+                        missing.append(f"mail.tracking.value:missing:{model} {res} {fname} changed without a tracked write")
+                except KeyError:
+                    pass
+        st["why"].update(why)
+        st["lines"].append(("mail.tracking.value", len(why) + len(missing),
+                            missing, [f"mail.tracking.value:{i}" for i in sorted(set(surplus) | bad)]))
+
+    @staticmethod
+    def _multiset_diff(actual, expected):
+        """(actual items matched, actual items unmatched, expected items unmatched) of two lists of hashables"""
+        left, matched, extra = collections.Counter(expected), [], []
+        for a in actual:
+            if left[a] > 0:
+                left[a] -= 1
+                matched.append(a)
+            else:
+                extra.append(a)
+        return matched, extra, list(left.elements())
+
+    def _u_variants(self, st):
+        """product.product, product.image and the image files, for the product.template rows -u created.
+        - variants: one per combination of the active values of the template's create_variant='always' attribute lines
+          (a template with none has one variant with an empty combination);
+        - extra image (website_sale `_set_extra_image_from_main_image`, on a template written with an image_1920): when
+          website_sale is installed and the template has an image_1920 file, exactly one product.image named like the
+          template, sequence -1, made by -u, whose files are the template's own image files (same field, same sha1)."""
+        if not table_exists(self.d, "product_product"):
+            return
+        templates = self._u_templates()
+        why, missing, surplus, expected = {}, [], [], 0
+        have = {t: table_exists(self.d, t) for t in ("product_template_attribute_line", "product_template_attribute_value")}
+        variants = collections.defaultdict(list)
+        for r in self._new_rows("product_product", ["product_tmpl_id", "combination_indices", "create_date"]):
+            variants[r[1]].append(r)
+        for tid in templates:
+            combos = []
+            if all(have.values()):
+                lcols = columns(self.d, "product_template_attribute_line")
+                lines = q(self.d, f"""SELECT l.id FROM product_template_attribute_line l JOIN product_attribute a ON a.id = l.attribute_id
+                     WHERE l.product_tmpl_id = %s AND a.create_variant = 'always'{' AND l.active' if 'active' in lcols else ''}
+                     ORDER BY l.id""", (tid,))
+                combos = [[r[0] for r in q(self.d, "SELECT id FROM product_template_attribute_value WHERE attribute_line_id = %s "
+                                                   "AND ptav_active", (line[0],))] for line in lines]
+            want = [",".join(str(i) for i in sorted(c)) for c in itertools.product(*combos)]
+            expected += len(want)
+            got = [r for r in variants.pop(tid, []) if self._in_u(r[3])]
+            ok, _x, absent = self._multiset_diff([r[2] or "" for r in got], want)
+            pool = list(got)
+            for comb in ok:
+                r = next(r for r in pool if (r[2] or "") == comb)
+                pool.remove(r)
+                why[("product.product", r[0])] = f"variant {comb or '(no attribute)'} of product.template {tid} made by -u"
+            surplus += [f"product.product:{r[0]}" for r in pool]
+            missing += [f"product.product:missing:template {tid} variant {c or '(no attribute)'}" for c in absent]
+        surplus += [f"product.product:{r[0]}" for rs in variants.values() for r in rs]
+        # the extra image and its files
+        images = collections.defaultdict(list)
+        for r in self._new_rows("product_image", ["product_tmpl_id", "name", "sequence", "create_date"]):
+            images[r[1]].append(r)
+        files = collections.defaultdict(list)
+        for r in self._new_rows("ir_attachment", ["res_model", "res_id", "res_field", "checksum", "create_date"]):
+            if r[1] == "product.image":
+                files[r[2]].append(r)
+        site = q(self.d, "SELECT 1 FROM ir_module_module WHERE name = 'website_sale' AND state = 'installed'") \
+            if table_exists(self.d, "ir_module_module") else []
+        for tid in templates if site and table_exists(self.d, "product_image") else []:
+            main = {r[0]: r[1] for r in q(self.d, "SELECT res_field, checksum FROM ir_attachment WHERE res_model = 'product.template' "
+                                                  "AND res_id = %s AND res_field LIKE 'image\\_%%'", (tid,))}
+            if "image_1920" not in main:
+                continue
+            nm = q(self.d, "SELECT name FROM product_template WHERE id = %s", (tid,))[0][0]
+            nm = nm.get("en_US") if isinstance(nm, dict) else nm
+            expected += 1 + len(main)
+            hit = [r for r in images.get(tid, []) if r[2] == nm and r[3] == -1 and self._in_u(r[4])]
+            if len(hit) != 1:
+                missing += [f"product.image:missing:template {tid} extra image {nm!r}"] if not hit else []
+                surplus += [f"product.image:{r[0]}" for r in images.pop(tid, [])]
+                continue
+            img = hit[0][0]
+            why[("product.image", img)] = f"extra image of product.template {tid} (website_sale) made by -u"
+            surplus += [f"product.image:{r[0]}" for r in images.pop(tid) if r[0] != img]
+            got = [r for r in files.pop(img, []) if self._in_u(r[5])]
+            ok, _x, absent = self._multiset_diff([(r[3], r[4]) for r in got], list(main.items()))
+            pool = list(got)
+            for key in ok:
+                r = next(r for r in pool if (r[3], r[4]) == key)
+                pool.remove(r)
+                why[("ir.attachment", r[0])] = f"{key[0]} file of the extra image {img} of product.template {tid}, same sha1 as the template's"
+            surplus += [f"ir.attachment:{r[0]}" for r in pool]
+            missing += [f"ir.attachment:missing:product.image {img} {a[0]}" for a in absent]
+        surplus += [f"product.image:{r[0]}" for rs in images.values() for r in rs]
+        surplus += [f"ir.attachment:{r[0]}" for rs in files.values() for r in rs]
+        st["why"].update(why)
+        st["lines"].append(("product.product, product.image and the image files", expected, missing, surplus))
+
+    def _u_attendances(self, st):
+        """resource.calendar.attendance rows of the resource.calendar rows -u created: the rows that calendar's data
+        record declares, pinned by its xmlid in U_CALENDAR_DATA (the verifier runs in the 19.0 image and cannot read the
+        20.0 data files); the attendances of any other new calendar, or any other new attendance, are unexplained"""
+        if not table_exists(self.d, "resource_calendar_attendance"):
+            return
+        have = columns(self.d, "resource_calendar_attendance")
+        cols = ["calendar_id", "dayofweek", "hour_from", "hour_to", "duration_hours", "create_date"]
+        att = collections.defaultdict(list)
+        for r in self._new_rows("resource_calendar_attendance", cols):
+            att[r[1]].append(r)
+        why, missing, expected = {}, [], 0
+        for cid, created in [(r[0], r[1]) for r in self._new_rows("resource_calendar", ["create_date"])]:
+            o = self.owner("dst", "resource.calendar", cid)
+            pinned = U_CALENDAR_DATA.get((o[0][0], o[0][1])) if o else None
+            if not pinned or not self._in_u(created):
+                continue
+            want = [(str(d), float(a), float(b), None if dur is None or "duration_hours" not in have else float(dur))
+                    for d, a, b, dur in pinned]
+            expected += len(want)
+            pool = [r for r in att.pop(cid, []) if self._in_u(r[6])]
+            key = lambda r: (str(r[2]), float(r[3]), float(r[4]), None if r[5] is None or "duration_hours" not in have else float(r[5]))  # noqa: E731
+            ok, _x, absent = self._multiset_diff([key(r) for r in pool], want)
+            for k in ok:
+                r = next(r for r in pool if key(r) == k)
+                pool.remove(r)
+                why[("resource.calendar.attendance", r[0])] = (f"attendance {k[0]} {k[1]}-{k[2]} of {o[0][0]}.{o[0][1]}, the calendar "
+                                                              f"record -u loaded")
+            att[cid] = pool
+            missing += [f"resource.calendar.attendance:missing:calendar {cid} {k[0]} {k[1]}-{k[2]}" for k in absent]
+        st["why"].update(why)
+        st["lines"].append(("resource.calendar.attendance", expected, missing,
+                            [f"resource.calendar.attendance:{r[0]}" for rs in att.values() for r in rs]))
+
+    def _u_calendars(self, st):
+        """calendar.calendar and calendar.user: calendar 20.0.1.1 post-migration calls res.users._generate_primary_calendar
+        for the users `share = false` (active or not) that have no primary calendar, which makes, per user, one calendar
+        named like the user (privacy: the user's settings value when it is public, private or confidential, else the
+        calendar.default_privacy parameter, public by default) and one calendar.user: the user, primary, owner, filter
+        active and checked, named like the user; res.users.primary_calendar_id points at it. The source has no calendar
+        table, so every `share = false` user of the target is eligible; a user whose `share` differs between the two
+        sides makes the whole derivation untrustworthy, and every row stays unexplained."""
+        if not (table_exists(self.d, "calendar_calendar") and table_exists(self.d, "calendar_user")):
+            return
+        cals = {r[0]: r[1:] for r in self._new_rows("calendar_calendar", ["name", "calendar_default_privacy", "create_date"])}
+        cus = {r[0]: r[1:] for r in self._new_rows("calendar_user", ["calendar_id", "user_id", "is_primary", "access_role",
+                                                                      "is_filter_active", "is_filter_checked", "name", "create_date"])}
+        why, missing, expected = {}, [], 0
+        share_d = {r[0]: r[1] for r in q(self.d, "SELECT id, share FROM res_users")}
+        share_s = {r[0]: r[1] for r in q(self.s, "SELECT id, share FROM res_users")} if table_exists(self.s, "res_users") else {}
+        moved = sorted(u for u, sh in share_s.items() if u in share_d and share_d[u] != sh)
+        if self.cal_post is not None and not moved:
+            names = {r[0]: r[1] for r in q(self.d, "SELECT u.id, p.name FROM res_users u "
+                                                   "JOIN res_partner p ON p.id = u.partner_id")}
+            param = q(self.d, "SELECT value FROM ir_config_parameter WHERE key = 'calendar.default_privacy'")
+            default = param[0][0] if param and param[0][0] else "public"
+            settings = {r[0]: r[1] for r in q(self.d, "SELECT user_id, calendar_default_privacy FROM res_users_settings")} \
+                if table_exists(self.d, "res_users_settings") and "calendar_default_privacy" in columns(self.d, "res_users_settings") else {}
+            primary = {r[0]: r[1] for r in q(self.d, "SELECT id, primary_calendar_id FROM res_users")} \
+                if "primary_calendar_id" in columns(self.d, "res_users") else {}
+            for uid in sorted(u for u, sh in share_d.items() if not sh):
+                expected += 2
+                privacy = settings.get(uid) if settings.get(uid) in ("public", "private", "confidential") else default
+                found = [(c, v) for c, v in cus.items() if v[1] == uid and v[2]]
+                cid = found[0][1][0] if len(found) == 1 else None
+                good = (cid in cals and len([1 for v in cus.values() if v[0] == cid]) == 1 and self._in_u(cals[cid][2])
+                        and self._in_u(found[0][1][7]) and cals[cid][:2] == (names.get(uid), privacy)
+                        and found[0][1][3:7] == ("owner", True, True, names.get(uid))
+                        and (not primary or primary.get(uid) == cid))
+                if not good:
+                    missing.append(f"calendar.calendar:missing:user {uid} primary calendar")
+                    continue
+                why[("calendar.calendar", cid)] = (f"primary calendar of internal user {uid}, made by calendar 20.0.1.1 "
+                                                   f"post-migration (upgrade.log:{self.cal_post})")
+                why[("calendar.user", found[0][0])] = f"owner entry of the primary calendar {cid} of user {uid} (calendar post-migration)"
+        if moved:
+            missing.append(f"calendar.calendar:missing:res.users.share differs between source and target for users {moved[:10]}")
+        st["why"].update(why)
+        st["lines"].append(("calendar.calendar and calendar.user", expected, missing,
+                            [f"calendar.calendar:{c}" for c in cals if ("calendar.calendar", c) not in why]
+                            + [f"calendar.user:{c}" for c in cus if ("calendar.user", c) not in why]))
+
     def _same_image(self, kept, aid):
         """target attachment AID has the res_field and checksum of an attachment of source payment.method KEPT"""
         r = q(self.d, "SELECT res_field, checksum FROM ir_attachment WHERE id = %s", (aid,))
@@ -798,6 +1154,8 @@ class Explain:
                 why = f"{o[0][0]} data created by -u"
             elif model == "ir.access":
                 why = self.migrated_access(rid)
+            elif model in U_CHILD_MODELS or (model == "ir.attachment" and (self.refs.get(("dst", "ir.attachment", rid)) or ("",))[0] == "product.image"):
+                why = self._u_why(model, rid)  # exact per-class derivation; no pair or cascade rule explains these
             elif depth < 5 and self.refs.get(("dst", fam(model), rid)):
                 # a row hangs off module data only through its (res_model, res_id) pair: a cascade FK is no owner
                 pm, pid = self.refs[("dst", fam(model), rid)]
@@ -1312,6 +1670,16 @@ def check_access(run, s, d, ex=None):
                 f"({n} expected)", not missing and not extra,
                 f"{len(missing)} expected rows absent, {len(extra)} rows not expected: " + "; ".join(bad) if bad else None,
                 data={"missing": missing, "unexpected": extra})
+
+
+def check_u_children(run, ex):
+    """one line per class of rows -u makes through a parent that is no (res_model, res_id) pair: the new rows equal what
+    -u makes from what it created, so a row that should exist and does not FAILs as well as a row it does not make"""
+    for label, n, missing, surplus in ex._u_state()["lines"] if ex else []:
+        bad = [f"missing {m.split(':missing:', 1)[1]}" for m in missing[:10]] + [f"unexplained {s}" for s in surplus[:10]]
+        run.add("counts", f"-u children: {label} equal what -u makes ({n} expected)", not missing and not surplus,
+                f"{len(missing)} expected rows absent, {len(surplus)} new rows -u does not make: " + "; ".join(bad) if bad else None,
+                data={"unexplained": missing + surplus, "missing": missing, "surplus": surplus})
 
 
 def sha1(path):
@@ -1883,6 +2251,12 @@ def main():
             s.connection.rollback()
             d.connection.rollback()
             run.add(fn.__name__[6:], "query error", False, str(e).splitlines()[0])
+    try:
+        check_u_children(run, ex)
+    except psycopg2.Error as e:
+        s.connection.rollback()
+        d.connection.rollback()
+        run.add("counts", "-u children: query error", False, str(e).splitlines()[0])
     check_files(run, s, d, o.src_filestore, o.dst_filestore, ex)
     check_effective_access(run, sp, dp, AccessRules(read_narrowings(o.narrowings), read_widenings(o.widenings, o.signer),
                                                     o.signer),
