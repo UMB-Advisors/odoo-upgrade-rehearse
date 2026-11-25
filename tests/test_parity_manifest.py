@@ -268,6 +268,27 @@ class TestManifestClassification(unittest.TestCase):
                          "rows per model")
         self.assertEqual(gone["status"], "FAIL", gone)  # a row lost from ir_act_server is a gone id
 
+    INH = ("INSERT INTO ir_model (model, transient) VALUES ('ir.actions.actions', false), ('ir.actions.act_window', false),"
+           " ('ir.actions.server', false), ('ir.actions.act_window.view', false);"
+           "CREATE TABLE ir_actions (id int PRIMARY KEY, create_date timestamp);"
+           "CREATE TABLE ir_act_window (PRIMARY KEY (id)) INHERITS (ir_actions);"
+           "CREATE TABLE ir_act_server (PRIMARY KEY (id)) INHERITS (ir_actions);"
+           "CREATE TABLE ir_act_window_view (id int PRIMARY KEY, create_date timestamp);"
+           f"INSERT INTO ir_act_window VALUES (5, {OLD}); INSERT INTO ir_act_window_view VALUES (1, {OLD});"
+           "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.actions.act_window', 5, 'mod', 'w5');")
+
+    def test_a_window_view_xmlid_owns_no_action(self):
+        # ir.actions.act_window.view is no action (own table and sequence, no INHERITS); fam() put it in
+        # the actions' id space, so its xmlid res_id 7 explained a new action 7
+        view7 = "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.actions.act_window.view', 7, 'mod', 'v7');"
+        r = self.line(self.counts(self.INH + view7, self.INH + view7 + f"INSERT INTO ir_act_server VALUES (7, {NEW});"),
+                      "rows per model")
+        self.assertEqual(r["status"], "FAIL", r)
+        self.assertIn("ir.actions.server:7", r["data"]["unexplained"], r)
+        act7 = "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.actions.server', 7, 'mod', 'a7');"
+        ok = self.counts(self.INH, self.INH + act7 + f"INSERT INTO ir_act_server VALUES (7, {NEW});")
+        self.assertEqual(self.line(ok, "rows per model")["status"], "PASS", ok)  # an action's own xmlid still owns it
+
     def test_a_table_the_probe_names_is_compared(self):
         # a model with a custom _table that no map knows is read from the probe snapshot's tables
         models = "INSERT INTO ir_model (model, transient) VALUES ('x.custom', false);"
@@ -298,7 +319,7 @@ class TestManifestClassification(unittest.TestCase):
     ACL_DST = (GROUPS + "INSERT INTO ir_model (model, transient) VALUES ('ir.access', false);"
                "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.access', 1, 'mod', 'access_one');"
                "CREATE TABLE ir_access (id int PRIMARY KEY, name text, group_id int REFERENCES res_groups ON DELETE CASCADE,"
-               " model_id int, domain text, operation text, create_date timestamp);"
+               " model_id int, domain text, operation text, create_date timestamp, active bool DEFAULT true);"
                "INSERT INTO ir_access VALUES"
                f" (1, 'module access', 7, 1, NULL, 'r', {NEW}),"
                f" (10, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', 'u', {NEW}),"
@@ -377,6 +398,13 @@ class TestManifestClassification(unittest.TestCase):
                                 + f", (17, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'r', {NEW});")
         self.assertEqual((r["status"], r["data"]["unexpected"][0][:12]), ("FAIL", "ir.access:17"), r)
         self.assertEqual(self.access_verdict(self.ACL_SRC, head)["status"], "FAIL")
+
+    def test_an_inactive_migrated_row_is_no_access(self):
+        # ir_access() makes every row active; a row switched off on the target lost its permission
+        head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
+        r = self.access_verdict(self.ACL_SRC, head + self.TWO + "UPDATE ir_access SET active = false WHERE id = 16;")
+        self.assertEqual(r["status"], "FAIL", r)
+        self.assertIn("unexpected ir.access:16", r["detail"])
 
     def test_h1_an_operation_a_source_rule_restricts_is_not_unrestricted(self):
         # H1(a): 'ru' with no domain, though the custom write rule limits the write to [x]
@@ -596,9 +624,21 @@ class TestManifestClassification(unittest.TestCase):
         r = self.line(self.files(src, dst, fs=fs), "every migrated attachment")
         self.assertEqual(r["status"], "FAIL", r)
         self.assertIn("no checksum", r["detail"])
-        legacy = src + f"INSERT INTO ir_attachment VALUES (12, '{self.HEX}', NULL, 'x.thing', 'old', 1, NULL, NULL, NULL, {OLD}, {OLD});"
+        # a legacy row is checked against the sha1 its name carries (Odoo names an object by it)
+        fs = tempfile.mkdtemp(dir=self.tmp)
+        good = pv.hashlib.sha1(b"legacy").hexdigest()
+        os.makedirs(os.path.join(fs, good[:2]))
+        with open(os.path.join(fs, good[:2], good), "wb") as f:
+            f.write(b"legacy")
+        legacy = src + f"INSERT INTO ir_attachment VALUES (12, '{good[:2]}/{good}', NULL, 'x.thing', 'old', 1, NULL, NULL, NULL, {OLD}, {OLD});"
         res = self.files(legacy, legacy, fs=fs)
         self.assertEqual(self.line(res, "every migrated attachment")["status"], "PASS", res)
+        with open(os.path.join(fs, good[:2], good), "wb") as f:  # same row, other bytes in the file
+            f.write(b"replaced")
+        res = self.files(legacy, legacy, fs=fs)
+        r = self.line(res, "every migrated attachment")
+        self.assertEqual(r["status"], "FAIL", res)
+        self.assertIn("not the sha1 its name says", r["detail"])
 
     def test_an_asset_bundle_row_is_not_diffed_but_its_file_is_resolved(self):
         # url /web/assets/% left the file loop with the row diff, so a bundle row with no file passed

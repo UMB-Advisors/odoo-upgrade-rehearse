@@ -280,12 +280,18 @@ def simulate_ir_access(acls, rules, implied, everyone, widest):
                       for c in o}) for key, o in ops.items()}
 
 
+# ir.actions.* models that are NOT actions: their own table and id sequence, no INHERITS (ir_actions) (19 and 20
+# ir_actions.py; the subtypes are `CREATE TABLE ir_act_* (...) INHERITS (ir_actions)` in base_data.sql)
+NOT_ACTIONS = {"ir.actions.act_window.view", "ir.actions.server.history", "ir.actions.todo"}
+
+
 def fam(model):
     """ir.actions.* share one id sequence (and the ir_actions parent table): one id space."""
-    return "ir.actions" if model.startswith("ir.actions.") else model
+    return "ir.actions" if model.startswith("ir.actions.") and model not in NOT_ACTIONS else model
 
 
 def model_table(model):
+    """the relation that holds every id of MODEL's id space (ir_actions holds its subtypes' rows: INHERITS)"""
     return "ir_actions" if fam(model) == "ir.actions" else model.replace(".", "_")
 
 
@@ -721,16 +727,18 @@ class Explain:
         if (not all(table_exists(self.s, t) for t in ("ir_model_access", "ir_rule", "rule_group_rel"))
                 or not table_exists(self.d, "ir_access") or "operation" not in columns(self.d, "ir_access")):
             return None
-        rows = [r for r in q(self.d, """SELECT a.id, a.name, m.model, a.group_id, a.domain, a.operation
-                    FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id""")
+        # ir_access() creates every row active (inactive only when its create fails, and then it is no access):
+        # an inactive row is never one it makes
+        rows = [r[:6] + (("",) if r[6] else ("x",)) for r in q(self.d, """SELECT a.id, a.name, m.model, a.group_id,
+                    a.domain, a.operation, a.active FROM ir_access a JOIN ir_model m ON m.id = a.model_id ORDER BY a.id""")
                 if not self.owner("dst", "ir.access", r[0])]
         best = None
         for variant in self._access_expected():
             seen, matched, extra = {}, {}, []
-            for aid, name, model, gid, dom, op in rows:
+            for aid, name, model, gid, dom, op, off in rows:
                 key = (gid, model, dom)
                 exp = variant.get(key)
-                if exp and key not in seen and (op or "") == exp[0] and self._access_name_ok(name, exp[1]):
+                if exp and not off and key not in seen and (op or "") == exp[0] and self._access_name_ok(name, exp[1]):
                     seen[key] = aid
                     matched[aid] = f"{model}[{op}] group {gid} domain {dom}"
                 else:
@@ -1373,13 +1381,16 @@ def check_files(run, s, d, src_fs, dst_fs, ex=None):
                 # a NULL checksum hashes nothing: only a row the source held the same way (a legacy row) is let by
                 if label == "migrated" and a.get(aid) != (fname, None):
                     bad.append(f"id={aid} {fname}: no checksum, the file is unchecked")
+                elif sha1(os.path.join(os.path.realpath(fs), fname)) != fname[3:]:
+                    # Odoo names a stored object by the sha1 of its bytes: the name is the checksum
+                    bad.append(f"id={aid} {fname}: no checksum and the content is not the sha1 its name says")
                 else:
                     unsummed += 1
             elif sha1(os.path.join(os.path.realpath(fs), fname)) != checksum:
                 bad.append(f"id={aid} {fname}: sha1 mismatch")
         run.add("files", f"every {label} attachment resolves to a file with its sha1 ({len(recs)})",
                 not bad, "; ".join(bad[:10]) + (f" (+{len(bad) - 10} more)" if len(bad) > 10 else "")
-                if bad else (f"{unsummed} legacy rows have no checksum: existence only" if unsummed else None))
+                if bad else (f"{unsummed} legacy rows have no checksum: their content is checked against the sha1 their name says" if unsummed else None))
 
 
 SUBSCRIPTION_COLS = {
