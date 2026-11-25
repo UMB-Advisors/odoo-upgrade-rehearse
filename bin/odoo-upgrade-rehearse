@@ -759,13 +759,12 @@ cannot_pass() {  # a tamper whose target is absent is SKIP; one that runs must F
   if [ -n "$aid" ] && ! [[ $fname =~ ^[0-9a-f]{2}/[0-9a-f]{40}$ ]]; then
     echo "-- tamper 1: attachment id=$aid has store_fname outside Odoo's form; not moved"; ok=1
   elif [ -n "$aid" ]; then
-    echo "-- tamper 1: mv filestore/mig/$fname aside (attachment id=$aid)"; ran=$((ran + 1))
-    fsdir=$(realpath -e "$work/data/filestore/mig" 2>/dev/null)
-    f=$work/data/filestore/mig/$fname
-    if [ -n "$fsdir" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && [ "$(realpath -e "$f")" = "$fsdir/$fname" ] &&
-        [ ! -e "$f.rehearsebak" ] && [ ! -L "$f.rehearsebak" ] && mv "$f" "$f.rehearsebak"; then
+    # move_aside.py checks and renames inside directory fds it opened (no path is re-resolved between the check and
+    # the move), refuses a symlink or a swapped entry and puts a swapped entry back, so no check can go stale
+    echo "-- tamper 1: move filestore/mig/$fname aside (attachment id=$aid)"; ran=$((ran + 1))
+    if python3 -I "$here/tools/move_aside.py" aside "$work/data/filestore/mig" "$fname"; then
       proof_run dropped-attachment mig "files: every migrated attachment resolves to a file with its sha1" || ok=1
-      mv "$f.rehearsebak" "$f"
+      python3 -I "$here/tools/move_aside.py" back "$work/data/filestore/mig" "$fname" || { echo "tamper 1: could not restore $fname"; ok=1; }
     else echo "tamper 1: cannot move $fname aside"; ok=1; fi
   else echo "-- tamper 1: SKIP, no stored attachment in copy"; fi
   mid=$(psql_db mig -At -c "SELECT min(id) FROM stock_move" 2>/dev/null)

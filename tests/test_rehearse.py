@@ -545,7 +545,7 @@ class TestCannotPassProof(unittest.TestCase):
                 f.write(body)
         if setup:
             setup(t)
-        stubs = (f"work={t}/w out={t}\n"
+        stubs = (f"here={REPO} work={t}/w out={t}\n"
                  f"psql_db() {{ case \"$*\" in *store_fname*) echo \"$*\" > {t}/attachment.sql; echo '7 {name}' ;; esac;"
                  " return 0; }\n"
                  "proof_run() { [ -e \"$work/data/filestore/mig/ab/" + "a" * 40 + "\" ] || echo PROOF-SAW-IT-MISSING; }\n"
