@@ -939,7 +939,8 @@ class Explain:
                     bad.add(c[0])
         missing = [f"mail.tracking.value:missing:message {m} has no value" for m in sorted(tracking_msgs - early)
                    if not any(c[1] == m for ch in by.values() for c in ch)]
-        for model, res in sorted({(msgs[m][0], msgs[m][1]) for m in tracking_msgs if self.new("mail.message", m)}):
+        # a record whose -u tracking messages all predate mail_tracking can carry no value for any write: none is expected
+        for model, res in sorted({(msgs[m][0], msgs[m][1]) for m in tracking_msgs - early if self.new("mail.message", m)}):
             if not self.alive("src", model, res):
                 continue
             for fname in tracked_fields.get(model, ()):

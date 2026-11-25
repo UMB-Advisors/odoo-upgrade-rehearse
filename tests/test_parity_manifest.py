@@ -875,6 +875,16 @@ class TestUChildren(PgCase):
         res = self.track(self.message(at=early), src=self.TSRC.replace("5, 'a'", "7, 'a'"), dst=self.TDST.replace("7, 'b'", "7, 'a'"))
         self.assertPass(res, "mail.tracking.value", 0)
 
+    def test_a_field_changed_on_a_record_whose_messages_all_predate_mail_tracking_takes_no_value(self):
+        # qty 5 -> 7 and state a -> b changed, and -u's only tracking message on the record predates mail_tracking: no
+        # value could be stored, so none is expected (a synthetic demo database meets this: data reloaded under -u
+        # before mail_tracking loads). A message after mail_tracking loaded still needs its values.
+        early = "'2026-11-14 20:00:01'"
+        self.assertPass(self.track(self.message(at=early)), "mail.tracking.value", 0)
+        res = self.track(self.message(at=early) + self.message(101))
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:missing:message 101 has no value")
+        self.assertFails(res, "mail.tracking.value", "mail.tracking.value:missing:x.rec 1 state changed without a tracked write")
+
     def test_a_forged_tracking_value_is_surplus(self):
         for name, extra, key in (
                 ("a duplicate of a field on the message", self.tv(202, 100, 1, None, None, 5, 7), "mail.tracking.value:202"),
