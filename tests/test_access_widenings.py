@@ -204,6 +204,23 @@ class TestCompanyContexts(Base):
             (res,) = [r for r in run.results if r["check"].startswith(TITLE)]
             self.assertEqual(res["status"], status, (bound, res))
 
+    def test_two_users_or_two_operations_gaining_one_record_still_count_twice(self):
+        # C2 collapses one user's contexts only: users 8 and 9 each gaining record 2 are 2 widenings under a * row, and so
+        # are create and write of one user on record 2 under an op-* row
+        for grants, row in (({(8, "mail.message", "create"): [1, 2], (9, "mail.message", "create"): [1, 2]},
+                             ("mail.message", "create", "*")),
+                            ({(8, "mail.message", "create"): [1, 2], (8, "mail.message", "write"): [1, 2]},
+                             ("mail.message", "*", "8"))):
+            src = probe({k: (True, [1]) for k in grants})
+            mig = probe({k: (True, v) for k, v in grants.items()})
+            for bound, status in ((2, "PASS"), (1, "FAIL")):
+                rows = [row + (bound, SIGNED)]
+                run = pv.Run()
+                rules = pv.AccessRules(pv.read_narrowings(self.tsv([])), pv.read_widenings(self.tsv(rows), SIGNER), SIGNER)
+                pv.check_effective_access(run, src, mig, rules, ({}, []))
+                (res,) = [r for r in run.results if r["check"].startswith(TITLE)]
+                self.assertEqual(res["status"], status, (row, bound, res))
+
     def test_the_company_contexts_not_tested_are_named_on_their_own_line(self):
         # decision 15 #4: a PASS says which company contexts it did not test, and which UID@CID roles it did
         run = pv.Run()

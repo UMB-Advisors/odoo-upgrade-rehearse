@@ -1882,6 +1882,12 @@ def read_widenings(path, signer=None):
     return {k: (cap, bool(sig and sig.search(reason)), reason) for k, (cap, reason) in rows.items()}, bad
 
 
+def who(role):
+    """the user a role is: UID for "UID" and "UID@CID" (a widening bound counts one record of one user's contexts once;
+    two users, or two operations, still count twice)"""
+    return str(role).partition("@")[0]
+
+
 def access_row(rows, model, op, role):
     """the most specific row for a cell: role ("UID@CID" only its own row, or *; never its UID's row, which covers the
     user's default context, not this company's), then op (exact before *)"""
@@ -1957,11 +1963,11 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
                     continue
                 unresolved += len(err_a)  # raises identically on both sides: refused on both
                 ra, rb = acc_a & both[model], acc_b & both[model]
-                if (acl_b and not acl_a) or rb - ra:  # the records themselves: one row's bound counts each once
-                    widened.append((role, model, op, {(model, i) for i in rb - ra},
+                if (acl_b and not acl_a) or rb - ra:  # the records themselves: one user's contexts count a record once
+                    widened.append((role, model, op, {(who(role), op, model, i) for i in rb - ra},
                                     f"{tag}: acl {acl_a}->{acl_b}, +{len(rb - ra)} records"))
                 if (acl_a and not acl_b) or ra - rb:
-                    narrowed.append((role, model, op, {(model, i) for i in ra - rb},
+                    narrowed.append((role, model, op, {(who(role), op, model, i) for i in ra - rb},
                                      f"{tag}: acl {acl_a}->{acl_b}, -{len(ra - rb)} records"))
         for succ, olds in sorted(successors.items()):
             for op in OPS:
@@ -1987,9 +1993,9 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
                     ids = expand(sp["model_ids"][olds[0]]) & expand(on_dst.get(succ, []))
                     ra, rb = pas[0][1] & ids, pb[1] & ids
                     if rb - ra:
-                        widened.append((role, succ, op, {(succ, i) for i in rb - ra}, f"{tag}: +{len(rb - ra)} records"))
+                        widened.append((role, succ, op, {(who(role), op, succ, i) for i in rb - ra}, f"{tag}: +{len(rb - ra)} records"))
                     if ra - rb:
-                        narrowed.append((role, succ, op, {(succ, i) for i in ra - rb}, f"{tag}: -{len(ra - rb)} records"))
+                        narrowed.append((role, succ, op, {(who(role), op, succ, i) for i in ra - rb}, f"{tag}: -{len(ra - rb)} records"))
     lost = sorted(set(sp.get("active_users", [])) - set(dp.get("active_users", [])))
     new_users = sorted(set(dp.get("active_users", [])) - set(sp.get("active_users", [])))
     if "active_users" not in dp or "active_users" not in sp:
@@ -2011,7 +2017,7 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
         if key is None:
             unrowed.append(entry)
             continue
-        used[key] = used.get(key, set()) | n  # distinct records: one record reached through two contexts counts once
+        used[key] = used.get(key, set()) | n  # (user, op, model, id): a record one user reaches in two contexts counts once
         if widenings[key][1]:
             signed += 1
         else:
