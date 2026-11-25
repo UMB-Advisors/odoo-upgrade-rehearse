@@ -210,13 +210,17 @@ class TestCompanyContexts(Base):
         rules = pv.AccessRules(pv.read_narrowings(self.tsv([])),
                                pv.read_widenings(self.tsv([("mail.message", "create", "8@2", 1, SIGNED)]), SIGNER), SIGNER)
         pv.check_effective_access(run, self.snap([1]), self.snap([1, 2]), rules, ({}, []))
-        (line,) = [r for r in run.results if r["check"].startswith(UNTESTED)]
+        lines = [r for r in run.results if r["check"].startswith(UNTESTED)]
+        self.assertEqual(len(lines), 1, run.results)
+        line = lines[0]
         self.assertIn("primary-company selection", line["check"])
         self.assertIn("enabled subsets", line["check"])
         self.assertIn("8@2", line["detail"])
         run = pv.Run()
         pv.check_effective_access(run, probe(SRC), probe(MIG), rules, ({}, []))
-        (line,) = [r for r in run.results if r["check"].startswith(UNTESTED)]
+        lines = [r for r in run.results if r["check"].startswith(UNTESTED)]
+        self.assertEqual(len(lines), 1, run.results)
+        line = lines[0]
         self.assertIn("no user with several companies", line["detail"])
 
 
