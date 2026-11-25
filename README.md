@@ -61,7 +61,9 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    - **Group membership:** users per group.
    - **Effective access:** each side's own ORM computes every (user, model, create/read/write/unlink)
      cell, and the two sides are compared cell by cell. A user with several companies is probed in the
-     default context (all of them) and again with each company selected alone (role `UID@CID`).
+     default context (all of them) and again with each company selected alone (role `UID@CID`, which
+     only a `UID@CID` or `*` row of the TSVs covers). A primary company chosen first of several, and
+     subsets of enabled companies, are not probed; an INFO line says so on every run.
    - **API keys:** a probe key made on the source authenticates on the target through XML-RPC and
      `/json/2`, and a wrong key is refused. Every key row (the probe key's too) keeps its owner, scope,
      expiry and hash.

@@ -305,8 +305,9 @@ class Explain:
 
     gone(model, id) and new(model, id) return the reason, or None (then the caller FAILs)."""
 
-    def __init__(self, s, d, log=None, analysis=None, renames=None, removed_data=None):
+    def __init__(self, s, d, log=None, analysis=None, renames=None, removed_data=None, tables=None):
         self.s, self.d, self.renames = s, d, renames or {}
+        self.tables = tables or ({}, {})  # (source, target) {model: _table} from the probe snapshots
         self.start, self.removed, self.log_lines = None, {}, 0
         self.where, self.pred, self.split_rows, self.split_line, self.split_of = {}, {}, 0, None, {}
         self.staged = {}  # (module, table) -> {"ids": ids deleted by id, "rows": predicate rows, "line": first line}
@@ -481,8 +482,15 @@ class Explain:
             return "no owner"
         return f"{o[0][0]} ({self.fates.get(o[0][0], 'not in a manifest')})"
 
+    def tab(self, side, model):
+        """the table of MODEL's id space on SIDE: the probe's _table for it (custom _table included), else the core name.
+        The ir.actions family stays on ir_actions: its subtype tables hold only their own ids (model_table)"""
+        if fam(model) == "ir.actions":
+            return model_table(model)
+        return self.tables[0 if side == "src" else 1].get(model) or model_table(model)
+
     def alive(self, side, model, rid):
-        ids = self.table_ids(side, model_table(model))
+        ids = self.table_ids(side, self.tab(side, model))
         return ids is not None and rid in ids
 
     def _fks(self, side, table):
@@ -499,7 +507,7 @@ class Explain:
 
     def prefetch(self, side, model, ids):
         """create_date, author and parents [(model, id)] of IDS on SIDE, one query per table"""
-        table, cr = model_table(model), self.cr[side]
+        table, cr = self.tab(side, model), self.cr[side]
         want = [i for i in ids if (side, fam(model), i) not in self.rows]
         if not want:
             return
@@ -1506,8 +1514,9 @@ def read_widenings(path, signer=None):
 
 
 def access_row(rows, model, op, role):
-    """the most specific row for a cell: role ("UID@CID", then UID, then *), then op (exact before *)"""
-    roles = (role, role.partition("@")[0], "*") if "@" in role else (role, "*")
+    """the most specific row for a cell: role ("UID@CID" only its own row, or *; never its UID's row, which covers the
+    user's default context, not this company's), then op (exact before *)"""
+    roles = (role, "*")
     keys = ((model, o, r) for r in roles for o in (op, "*"))
     return next((k for k in keys if k in rows), None)
 
@@ -1579,10 +1588,12 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
                     continue
                 unresolved += len(err_a)  # raises identically on both sides: refused on both
                 ra, rb = acc_a & both[model], acc_b & both[model]
-                if (acl_b and not acl_a) or rb - ra:
-                    widened.append((role, model, op, len(rb - ra), f"{tag}: acl {acl_a}->{acl_b}, +{len(rb - ra)} records"))
+                if (acl_b and not acl_a) or rb - ra:  # the records themselves: one row's bound counts each once
+                    widened.append((role, model, op, {(model, i) for i in rb - ra},
+                                    f"{tag}: acl {acl_a}->{acl_b}, +{len(rb - ra)} records"))
                 if (acl_a and not acl_b) or ra - rb:
-                    narrowed.append((role, model, op, len(ra - rb), f"{tag}: acl {acl_a}->{acl_b}, -{len(ra - rb)} records"))
+                    narrowed.append((role, model, op, {(model, i) for i in ra - rb},
+                                     f"{tag}: acl {acl_a}->{acl_b}, -{len(ra - rb)} records"))
         for succ, olds in sorted(successors.items()):
             for op in OPS:
                 cells += 1
@@ -1600,16 +1611,16 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
                 # ir.model.access must not gain the ir.access that holds both
                 acl_a = all(x[0] for x in pas)
                 if pb[0] and not acl_a:
-                    widened.append((role, succ, op, 0, f"{tag}: acl {acl_a}->True"))
+                    widened.append((role, succ, op, set(), f"{tag}: acl {acl_a}->True"))
                 elif any(x[0] for x in pas) and not pb[0]:
-                    narrowed.append((role, succ, op, 0, f"{tag}: acl True->False"))
+                    narrowed.append((role, succ, op, set(), f"{tag}: acl True->False"))
                 if len(olds) == 1:  # a 1:1 rename keeps ids: records are compared too
                     ids = expand(sp["model_ids"][olds[0]]) & expand(on_dst.get(succ, []))
                     ra, rb = pas[0][1] & ids, pb[1] & ids
                     if rb - ra:
-                        widened.append((role, succ, op, len(rb - ra), f"{tag}: +{len(rb - ra)} records"))
+                        widened.append((role, succ, op, {(succ, i) for i in rb - ra}, f"{tag}: +{len(rb - ra)} records"))
                     if ra - rb:
-                        narrowed.append((role, succ, op, len(ra - rb), f"{tag}: -{len(ra - rb)} records"))
+                        narrowed.append((role, succ, op, {(succ, i) for i in ra - rb}, f"{tag}: -{len(ra - rb)} records"))
     lost = sorted(set(sp.get("active_users", [])) - set(dp.get("active_users", [])))
     new_users = sorted(set(dp.get("active_users", [])) - set(sp.get("active_users", [])))
     if "active_users" not in dp or "active_users" not in sp:
@@ -1631,13 +1642,13 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
         if key is None:
             unrowed.append(entry)
             continue
-        used[key] = used.get(key, 0) + n
+        used[key] = used.get(key, set()) | n  # distinct records: one record reached through two contexts counts once
         if widenings[key][1]:
             signed += 1
         else:
             unsigned.append(f"{entry} <- row {'/'.join(key)} (max {widenings[key][0]}): {widenings[key][2]}")
-    over = [f"{'/'.join(k)}: {n} records widened, bound {widenings[k][0]}" for k, n in sorted(used.items())
-            if n > widenings[k][0]]
+    over = [f"{'/'.join(k)}: {len(n)} records widened, bound {widenings[k][0]}" for k, n in sorted(used.items())
+            if len(n) > widenings[k][0]]
     gaps = unrowed + over + [f"widenings TSV malformed: {b}" for b in bad_widenings]
     run.add("access", f"{title} ({shape})", not gaps and not unsigned and not errors,
             "; ".join((gaps + errors)[:10]) + f" ({len(widened)} widened: {len(unrowed)} without a row, "
@@ -1645,6 +1656,14 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
             f"{len(errors)} errors)" if widened or gaps or errors else None,
             data={"widened": [w[4] for w in widened], "unrowed": unrowed, "unsigned": unsigned, "signed": signed,
                   "over": over, "errors": errors, "unresolved": unresolved, "gone": gone, "successors": successors})
+    # decision 15 #4: a PASS of this check says which company contexts it did not test (the probe runs each company of a
+    # user with several alone, as UID@CID; it does not run the primary company first of a selection, nor enabled subsets)
+    company_roles = sorted({str(r) for r in sp["roles"] if "@" in str(r)})
+    run.add("access", f"company contexts NOT tested: primary-company selection (a company first of several) and enabled "
+            f"subsets of companies; tested alone: {len(company_roles)} UID@CID roles", True,
+            "untested: primary-company selection and enabled subsets of companies" + (
+                f"; alone: {', '.join(company_roles[:10])}" + (" ..." if len(company_roles) > 10 else "")
+                if company_roles else " (no user with several companies in the probe)"), info=True)
     if unsigned:
         run.add("access", f"widenings on unsigned rows of the widenings TSV, awaiting sign-off "
                 f"({len(unsigned)} cells, signer {rules.signer or 'none'})", True, "; ".join(unsigned), info=True,
@@ -1657,9 +1676,10 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
         if key is None:
             undocumented.append(entry)
             continue
-        used[key] = used.get(key, 0) + n
+        used[key] = used.get(key, set()) | n
         documented += 1
-    over = [f"{'/'.join(k)}: {n} records narrowed, bound {narrowings[k]}" for k, n in sorted(used.items()) if n > narrowings[k]]
+    over = [f"{'/'.join(k)}: {len(n)} records narrowed, bound {narrowings[k]}" for k, n in sorted(used.items())
+            if len(n) > narrowings[k]]
     undocumented += over
     run.add("access", f"narrowings documented in the narrowings TSV ({documented} documented)",
             not undocumented, "; ".join(undocumented[:10]) + f" ({len(undocumented)} undocumented)" if undocumented else None,
@@ -1842,13 +1862,13 @@ def main():
     d = psycopg2.connect(o.dst_dsn).cursor()
     renames = read_renames(o.renames)
     docs = read_removed_data(o.removed_data) if o.removed_data else []
-    ex = Explain(s, d, o.upgrade_log, o.analysis, renames[0], docs)
+    sp, dp, sh, dh = load(o.src_probe), load(o.dst_probe), load(o.src_http), load(o.dst_http)
+    tables = ((sp or {}).get("tables", {}), (dp or {}).get("tables", {}))
+    ex = Explain(s, d, o.upgrade_log, o.analysis, renames[0], docs, tables)
     print(f"explain: upgrade start {ex.start or 'unknown'} (UTC), {ex.log_lines} deletion log lines, {len(ex.removed)} ids "
           f"deleted by -u, {len(ex.dropped)} dropped xmlids" + ("" if o.analysis else ", no analysis dir")
           + f", {len(docs)} removed_data.md, {len(ex.doc_why)} source rows documented and logged deleted"
           + "".join(f"\nexplain: removed_data unusable, explains nothing: {e}" for e in ex.doc_errors))
-    sp, dp, sh, dh = load(o.src_probe), load(o.dst_probe), load(o.src_http), load(o.dst_http)
-    tables = ((sp or {}).get("tables", {}), (dp or {}).get("tables", {}))
     for fn in (check_counts, check_accounting, check_stock, check_audit, check_access, check_business):
         try:
             if fn is check_counts:

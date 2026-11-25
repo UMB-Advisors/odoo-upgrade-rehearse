@@ -67,16 +67,16 @@ class TestManifestClassification(unittest.TestCase):
         cr.execute(META + sql)
         return cr
 
-    def explain(self, s, d, log):
+    def explain(self, s, d, log, tables=None):
         path = os.path.join(self.tmp, uuid.uuid4().hex + ".log")
         with open(path, "w") as f:
             f.write(LOG_HEAD + log)
-        return pv.Explain(s, d, path, None, {})
+        return pv.Explain(s, d, path, None, {}, None, tables)
 
     def counts(self, src, dst, log="", renames=None, tables=None):
         s, d = self.db(src), self.db(dst)
         run = pv.Run()
-        pv.check_counts(run, s, d, self.explain(s, d, log), renames or {}, **({"tables": tables} if tables else {}))
+        pv.check_counts(run, s, d, self.explain(s, d, log, tables), renames or {}, **({"tables": tables} if tables else {}))
         return run.results
 
     @staticmethod
@@ -525,6 +525,28 @@ class TestManifestClassification(unittest.TestCase):
         run = pv.Run()
         pv.check_counts(run, s, d, pv.Explain(s, d, None, None, {}), {})
         self.assertEqual(self.line(run.results, "rows per model")["status"], "FAIL")
+
+    # ---- a model whose _table is not model_table(): the probe's tables map names it (tamper a5)
+    CUSTOM = ("CREATE TABLE x_custom_t (id int PRIMARY KEY, create_date timestamp);"
+              "INSERT INTO ir_model (model, transient) VALUES ('x.custom', false);")
+    CUSTOM_TABLES = ({"x.custom": "x_custom_t"}, {"x.custom": "x_custom_t"})
+
+    def test_a_row_of_a_model_with_its_own_table_is_read_from_that_table(self):
+        owned = ("INSERT INTO ir_model_data (model, res_id, module, name, noupdate)"
+                 " VALUES ('x.custom', 5, 'mod', 'five', false);")
+        res = self.counts(self.CUSTOM, self.CUSTOM + f"INSERT INTO x_custom_t VALUES (5, {NEW});" + owned,
+                          unlink("x.thing", [9]), tables=self.CUSTOM_TABLES)
+        self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)  # created by -u: explained
+        res = self.counts(self.CUSTOM, self.CUSTOM + f"INSERT INTO x_custom_t VALUES (5, {OLD});" + owned,
+                          unlink("x.thing", [9]), tables=self.CUSTOM_TABLES)
+        self.assertEqual(self.line(res, "rows per model")["status"], "FAIL", res)  # created before -u: not explained
+
+    def test_an_action_subtype_is_read_from_ir_actions_not_its_own_table(self):
+        # ir.actions.act_window's _table is ir_act_window (a subtype: only its own ids); its rows and ids are ir_actions'
+        s = self.db("CREATE TABLE ir_actions (id int PRIMARY KEY, create_date timestamp);")
+        ex = pv.Explain(s, s, None, None, {}, None, ({"ir.actions.act_window": "ir_act_window"}, {}))
+        self.assertEqual(ex.tab("src", "ir.actions.act_window"), "ir_actions")
+        self.assertEqual(ex.tab("dst", "x.custom"), "x.custom".replace(".", "_"))
 
     # ---- mail.message
     MSG = ("CREATE TABLE mail_message (id int PRIMARY KEY, model text, res_id int, author_id int, create_date timestamp);"
