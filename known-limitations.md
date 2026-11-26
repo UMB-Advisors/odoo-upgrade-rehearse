@@ -45,7 +45,7 @@ open in this release.
 | 27 | Rendition pins are computed with the target image's own `image_process`: they check what `-u` stored, not Odoo's resize code itself | out of scope |
 | 28 | On the demo copy tampers 23-24 SKIP because `-u` made no variant for a new template without attribute lines; tampers 25-26 SKIP after their lookup fails (the copy has no `product_image` table, row 20); tamper 32 SKIPs because `-u` made no extra image. Their proof needs a copy where `-u` makes both | no proof on the demo copy |
 | 29 | A `-u` template with no rendition pin and no image files is not checked, so a migration that drops every image file of a template whose image cannot be pinned (row 26), and leaves no extra image of it either, still passes | false PASS (plausible) |
-| 30 | A rendition pin entry that is not a mapping (for example a string) stops the verifier with an exception before any verdict line when a checked template selects it | fails closed, no report |
+| 30 | A rendition pin entry that is not a mapping (for example a string) stops the verifier with an exception when a checked template selects it: the lines of the checks before it are printed, but no PARITY line and no JSON report | fails closed, no verdict |
 | 31 | Tamper 32 copies the image_128 file over image_256; when a template's two renditions are identical that changes nothing, parity correctly PASSes the scratch copy, and the tamper proof fails | false FAIL on the tamper proof |
 
 ## Planted rows
