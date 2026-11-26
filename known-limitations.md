@@ -1,0 +1,52 @@
+# Known limitations of odoo-upgrade-rehearse 0.x
+
+These are the shapes the parity gate does not yet catch, or catches wrongly. They are
+open in this release.
+
+- A "false PASS" row means a migration that is wrong in that shape still passes the gate.
+- A "false FAIL" row means the gate reports FAIL on a correct migration (noise, not a miss).
+- Rows marked "plausible" were reasoned from the code and not reproduced.
+
+## High
+
+| # | Shape | Effect |
+|---|---|---|
+| 1 | Tracking history is derived from the target, so a tracking message deleted by the migration still passes | false PASS |
+| 2 | Tracking date and datetime values, and many2one names, are not compared | false PASS |
+| 3 | A lost `-u` template gives "0 expected" instead of a missing expectation | false PASS |
+| 4 | A variant's active state and its combination links are not read | false PASS |
+| 5 | Variant exclusions are not filtered | false PASS |
+| 6 | Whether a `-u` template gets an extra image follows website_sale's state on the target and the presence of its table (each rendition's content is pinned from the target image's data files) | false PASS (plausible) |
+| 7 | An image with no content passes | false PASS |
+| 8 | An extra image's name and sequence are not compared | false PASS (plausible) |
+| 9 | A planted xmlid exempts a surplus `ir.access` row from being explained | false PASS |
+| 10 | The target's group graph (implied groups) is accepted as the reference | false PASS |
+| 11 | A company context that exists only on the target is not flagged; primary-company coverage of the company-context line is missing | false PASS |
+| 12 | Custom `ir.actions.*` models are not handled as their own subtype | false PASS |
+| 13 | `gone()` takes the table name from the model name rather than from the source | false PASS |
+| 14 | A bundle row with NULL/NULL keys passes | false PASS |
+| 15 | The calendar fallback parameter (default privacy), the partner name and a share user's pointer are read from the target | false PASS |
+| 16 | A neutralized end equal to reset passes | false PASS (plausible) |
+| 17 | An always-line with no active values is reported as covered | false PASS (plausible) |
+| 18 | Rows whose `res_model`/`res_id` point at a record with no creation evidence are accepted | false PASS |
+
+## Medium
+
+| # | Shape | Effect |
+|---|---|---|
+| 19 | `move_aside` does not move root ancestors, so the tamper-1 race is closed only for the leaf and the shard | false PASS on the tamper proof |
+| 20 | A failed proof-selector query is read as SKIP instead of FAIL (tampers 1-31; tamper 32 counts it as not FAILing) | false PASS on the tamper proof |
+| 21 | The tracking cutoff compares the transaction start (`create_date`) with a log line; telling per-write availability needs a captured write log | unclear |
+| 22 | Two checks fail closed on a correct migration | false FAIL |
+| 23 | Attendance name, `week_type` and sequence are not compared | false PASS |
+| 24 | Per-operation origin picks admit names that no scan order writes (group, model, domain and operations stay exact) | false PASS |
+| 25 | One more check fails closed on a correct migration | false FAIL |
+| 26 | A `-u` template with image files has no rendition pin when its image is not a `file=` of an XML data record (set from code, a webp image, or two different images for one xmlid), and then FAILs | false FAIL |
+| 27 | Rendition pins are computed with the target image's own `image_process`: they check what `-u` stored, not Odoo's resize code itself | out of scope |
+| 28 | The demo copy has no website_sale, so tampers 23-26 and 32 SKIP on it; their proof needs a copy that has it | no proof on the demo copy |
+
+## Planted rows
+
+Rows planted on purpose to defeat the gate (rather than produced by a migration bug)
+are outside what the gate is built to catch. Shapes of that kind found so far are
+tracked as hardening work, not as limitations of a normal rehearsal.
