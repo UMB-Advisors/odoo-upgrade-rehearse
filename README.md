@@ -74,7 +74,9 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    - **Subscriptions** (OCA `subscription_oca`): unchanged.
 5. **Differences must be explained mechanically.** A gone or new id passes only if the upgrade log shows
    `-u` deleting or creating module data, or if an OpenUpgrade `removed_data.md` documents the deletion and
-   that module's migration stage logged it. Anything else FAILs, and rows without an owner always FAIL.
+   that module's migration stage logged it. Anything else FAILs, and rows without an owner FAIL, except
+   `ir.access` rows that 20.0's end-migration made from custom 19.0 access, each matched to the source's
+   access data.
    The child rows `-u` makes through a parent that is not a `(res_model, res_id)` pair are derived exactly,
    one `counts: -u children: ...` line per class, where a missing row and a surplus row both FAIL: tracking
    values of `-u`'s own tracked writes (none on a message made before `mail_tracking` loads), the variants,
@@ -90,7 +92,8 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
 7. **`--cannot-pass-proof`: the verifier is shown able to FAIL.** The tool tampers with one thing at a
    time. Each tamper must FAIL its own check line, a line that PASSes untampered. Tampers 1 (file), 2 (stock
    quantity) and 9 (subscription date) change the migrated database or its filestore in place and revert
-   it; the others run in a scratch copy. The proof is judged only when the untampered parity PASSes;
+   it; tamper 13 runs the verifier on the migrated database with a changed copy of the upgrade log; the
+   others run in a scratch copy. The proof is judged only when the untampered parity PASSes;
    otherwise the report says "not judged". The tampers are:
    - a missing file (one whose `store_fname` has Odoo's own form, so the move stays in the filestore)
    - a changed stock quantity
@@ -100,6 +103,7 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    - a changed company value
    - an unpublished page
    - a restricted page made public
+   - a moved subscription next invoice date
    - a deleted owner-less partner
    - a deleted live attachment
    - a changed kept company-dependent value
@@ -111,6 +115,10 @@ One run is a pipeline. Each stage is timed in `out/timings.tsv` and `out/report.
    - three shapes only a rebuild of `ir_access()` catches: a read row and the write row under a rule's
      domain merged into one unrestricted row, a create row from a rule no ACL grants create, and a module
      ACL padded with a custom one (each SKIPs when the source lacks its rows)
+   - the child rows `-u` makes (each SKIPs when `-u` made none): a tracking value deleted or planted, a
+     variant deleted or planted, an extra image's file deleted or planted, an attendance of a calendar `-u`
+     loaded deleted or changed, a primary calendar deleted or planted for a share user, a calendar `-u` loaded
+     deleted with its attendances, and the same wrong image_256 rendition on a template and its extra image
 
    After the last tamper, the untampered verifier must PASS again. That also shows the in-place tampers
    were reverted.
@@ -184,16 +192,25 @@ parsed, never sourced. Its format is `key=value`. Paths are absolute or relative
 the header of `bin/odoo-upgrade-rehearse` for the exact rules.
 
 ```ini
-pin=odoo:19.0-20260723              # the source build production runs
-neutralize_sql=neutralize-mine.sql  # your integrations' credentials and endpoints
-neutralize_check_sql=check-mine.sql # must RAISE on a leftover (and on the raw copy)
-hook=hook.sh                        # defines hook(); your business checks after parity (a container
-                                    # it starts carries --label "$run_label", so cleanup removes it)
-narrowings=narrowings.tsv           # documented access losses (role: uid, uid@company or *)
-widenings=widenings.tsv             # access gains, each signed by...
-signer=jane.doe                     # ...this name: "decided-by: jane.doe 2026-11-23"
-pre_src_sql=fix-before-dump.sql     # data fixes production gets before its final dump
-install=my_new_module               # modules the upgrade must add
+# the source build production runs
+pin=odoo:19.0-20260723
+# your integrations' credentials and endpoints
+neutralize_sql=neutralize-mine.sql
+# must RAISE on a leftover (and on the raw copy)
+neutralize_check_sql=check-mine.sql
+# defines hook(); your business checks after parity (a container it starts carries
+# --label "$run_label", so cleanup removes it)
+hook=hook.sh
+# documented access losses (role: uid, uid@company or *)
+narrowings=narrowings.tsv
+# access gains, each signed by...
+widenings=widenings.tsv
+# ...this name: "decided-by: jane.doe 2026-11-23"
+signer=jane.doe
+# data fixes production gets before its final dump
+pre_src_sql=fix-before-dump.sql
+# modules the upgrade must add
+install=my_new_module
 ```
 
 ## Worked example: an Odoo demo database
@@ -211,11 +228,12 @@ bin/odoo-upgrade-rehearse --label demo --dump demo-nd/demo.dump --filestore demo
 ```
 
 These are the results on odoo:19.0-20260723 to odoo:20.0 (image 0550719a), using an OpenUpgrade 20.0
-checkout with the modules `contacts,mail,account,sale_management,stock,website`.
+checkout with the modules `contacts,mail,account,sale_management,stock,website`. The first row was run
+with this release; the other two come from an earlier release, which had four checks fewer.
 
 | Database | Parity | Cannot-pass proof | Why |
 |---|---|---|---|
-| `DEMO=0` + seed, `examples/demo/gate.conf` | **PASS**: 30 pass, 0 fail, 4 skip | **held**: each tamper that ran FAILed its own check line, then the restored copy PASSed again; tampers 8 and 9 SKIP (no restricted page, no subscriptions) | 5 access narrowings that 20.0's rules make are documented in `examples/demo/narrowings.tsv`, each citing the 20.0 file that removes the access |
+| `DEMO=0` + seed, `examples/demo/gate.conf` | **PASS**: 34 pass, 0 fail, 4 skip, 6 info | **held**: each tamper that ran FAILed its own check line, then the restored copy PASSed again; tampers 8, 9 and 17-32 SKIP (no restricted page, no subscriptions, no custom ACL, and `-u` made none of the child rows they need) | 5 access narrowings that 20.0's rules make are documented in `examples/demo/narrowings.tsv`, each citing the 20.0 file that removes the access |
 | `DEMO=0` + seed, no gate file | FAIL: 29 pass, 1 fail | not judged (needs a PASS baseline) | the same 5 narrowings, undocumented |
 | with Odoo demo data | FAIL: 23 pass, 7 fail | not judged | see below |
 

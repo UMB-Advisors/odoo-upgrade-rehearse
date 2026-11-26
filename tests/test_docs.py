@@ -34,7 +34,11 @@ FACTS = [
     (20, "tampers 4, 6, 10 and 12", "(tampers 1-31)"),
     (20, "the row picks of tampers 15 and 17", None),
     (20, "source `to_regclass('product_image')` probe", None),
-    (20, "its template has an xmlid and both the template and the image hold an image_256 file", None),
+    (20, "its template has an xmlid and both the template and the image have an image_256 attachment row",
+     "hold an image_256 file"),
+    (20, "tamper 22's new id", None),
+    (20, "free-slot test reads a failed lookup as a free slot", None),
+    (26, "unless another of its xmlids has a pin", None),
     # pin_renditions.py: what gets no pin (webp and conflicting images are file= records too)
     (26, "a `file=` that names no file on the addons path, a webp file, or an xmlid whose records name different images",
      "not a `file=`"),
@@ -44,9 +48,11 @@ FACTS = [
     (29, "no image files", None),
     (29, "no extra image", None),
     (29, "its variants are still compared", "is not checked,"),
+    (29, "drops every image attachment row", "drops every image file"),
     (30, "when a checked template selects it", None),
     (30, "no PARITY line", None),
     (30, "A JSON null entry is read as no pin", None),
+    (30, "gets no image check when it holds none (row 29); that case gives a verdict", "is not checked when it holds none"),
 ]
 
 
@@ -67,6 +73,20 @@ class TestDocs(unittest.TestCase):
                 self.assertIn(present, got[n][0])
                 if absent:
                     self.assertNotIn(absent, got[n][0])
+
+    def test_readme_gate_example_parses_and_its_claims_hold(self):
+        text = read("README.md")
+        ini = text.split("```ini\n", 1)[1].split("```", 1)[0]
+        for line in ini.splitlines():
+            # the gate parser keeps everything after "=", so a comment must be on a line of its own
+            if line.strip() and not line.lstrip().startswith("#"):
+                self.assertRegex(line, r"^[a-z_]+=[^\s#]+$")
+        self.assertNotIn("rows without an owner always FAIL", text)
+        self.assertIn("tamper 13 runs the verifier on the migrated database", text)
+        self.assertIn("a moved subscription next invoice date", text)
+        self.assertIn("the same wrong image_256 rendition on a template and its extra image", text)
+        self.assertIn("**PASS**: 34 pass, 0 fail, 4 skip, 6 info", text)
+        self.assertNotIn("tampers 8 and 9 SKIP (", text)
 
     def test_verifier_docstring_names_the_pin_options(self):
         doc = ast.get_docstring(ast.parse(read("tools", "parity_verify.py")))
