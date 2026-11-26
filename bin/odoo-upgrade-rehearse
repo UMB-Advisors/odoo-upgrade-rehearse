@@ -82,7 +82,12 @@
 # a row it does not make, FAIL the class's own line "counts: -u children: ..."): a tracking value deleted or planted
 # (21, 22), a variant deleted or planted (23, 24), an extra image's file deleted or planted (25, 26), an attendance of
 # the calendar -u loaded deleted or changed (27, 28), a primary calendar deleted or one planted for a share user (29, 30),
-# and the calendar -u loaded deleted with its attendances (31).
+# the calendar -u loaded deleted with its attendances (31), and the same wrong image_256 rendition (image_128's file and
+# checksum) on a template and its extra image alike (32: only the rendition pins catch it; both owners' missing keys and
+# the extra image's file must be listed).
+# Rendition pins (tools/pin_renditions.py, stage rendition-pins): the sha1 of each image rendition of every
+# product.template data record, computed in the target image from the modules' files; the verifier gets the target image
+# id, and pins of another image, unreadable pins or a -u template with image files and no pin FAIL.
 # Each neutralization is followed by sql/neutralize-check.sql (fail closed) and a check that database.uuid no
 # longer matches the dump's. A failure on src aborts the run; on mig it FAILs and aborts the run before
 # anything else reads or boots mig; on a probe or tamper scratch it FAILs the run.
@@ -213,7 +218,7 @@ docker network create --internal -o com.docker.network.bridge.inhibit_ipv4=true 
 cleanup() {
   # by exact name, and a hook's containers by this run's label: a name pattern would also match another run's
   # containers (label a-hook's db starts with rehearse-a-hook)
-  docker rm -fv "$db" "$p-odoo" "$p-dpkg" "$p-shell" "$p-verify" "$p-egress" "$p-preflight" "$p-http" "$p-probe" $(docker ps -aq --filter "label=$run_label") >/dev/null 2>&1
+  docker rm -fv "$db" "$p-odoo" "$p-dpkg" "$p-shell" "$p-verify" "$p-egress" "$p-preflight" "$p-http" "$p-probe" "$p-pins" $(docker ps -aq --filter "label=$run_label") >/dev/null 2>&1
   docker network rm "$net" >/dev/null 2>&1
   rm -rf "$work"; rm -f "${gateparsed:-}"
 }
@@ -375,6 +380,12 @@ failure_list() {
       WHERE state NOT IN ('uninstalled', 'uninstallable') ORDER BY name" > "$out/modules.tsv" || return 1
   python3 "$here/tools/failure_list.py" "$out" "$to"
 }
+rendition_pins() {  # the sha1 of each image rendition of every product.template data record on the target addons path,
+  # computed in the target image from the modules' own files (tools/pin_renditions.py), never read from mig
+  docker run --rm --name "$p-pins" --network none --memory "$memory" --user "$(id -u):$(id -g)" "${envs[@]}" "${mounts[@]}" \
+    -v "$here/tools:/t:ro" -v "$out:/out" --entrypoint python3 "$image_id" -I /t/pin_renditions.py "$image_id" \
+    /out/rendition-pins.json "$apath"
+}
 verify() {  # verify TAG [DSTDB] -> exit code of the verifier (filestore is always mig's)
   # DST_PROBE / DST_HTTP replace the target's probe results (tamper proofs). The -u log, the OpenUpgrade
   # checkout and the optional analysis dir explain id differences that -u makes on purpose (parity_verify.py,
@@ -390,7 +401,8 @@ verify() {  # verify TAG [DSTDB] -> exit code of the verifier (filestore is alwa
     --src-dsn "host=$db dbname=src user=odoo password=odoo" --dst-dsn "host=$db dbname=${2:-mig} user=odoo password=odoo" \
     --src-filestore /fs/src --dst-filestore /fs/mig --json "/out/parity-$1.json" \
     --src-probe /out/probe-src.json --dst-probe "${DST_PROBE:-/out/probe-mig.json}" \
-    --src-http /out/http-src.json --dst-http "${DST_HTTP:-/out/http-mig.json}"
+    --src-http /out/http-src.json --dst-http "${DST_HTTP:-/out/http-mig.json}" \
+    --rendition-pins /out/rendition-pins.json --target-image "$image_id"
 }
 
 # ---- probes, always on throwaway clones (see the header)
@@ -513,7 +525,7 @@ db_tamper() {  # db_tamper NAME CHECK KEY SQL : SQL in a scratch copy of mig (no
   psql_db postgres -c "DROP DATABASE IF EXISTS proof"
   return $ok
 }
-manifest_tampers() {  # tampers 10-12 and 15-31: what the id explanations cover must not hide a real loss or addition
+manifest_tampers() {  # tampers 10-12 and 15-32: what the id explanations cover must not hide a real loss or addition
   local bad=0 pid aid c m f cid rid v t nid aname mmodel gid xg mid ur uu rname rmodel rgid aname2 pname pmodel pgid caname
   pid=$(psql_db mig -At -c "SELECT p.id FROM res_partner p WHERE NOT EXISTS (
       SELECT 1 FROM ir_model_data d WHERE d.model = 'res.partner' AND d.res_id = p.id) ORDER BY p.id LIMIT 1")
@@ -731,6 +743,30 @@ manifest_tampers() {  # tampers 10-12 and 15-31: what the id explanations cover 
           UPDATE pu SET id = $n2, calendar_id = $nid, user_id = $su; INSERT INTO calendar_user SELECT * FROM pu" || bad=$((bad + 1))
     else echo "-- tamper 30: SKIP, no share user without a calendar"; fi
   else echo "-- tamper 29-30: SKIP, calendar post-migration made no primary calendar"; fi
+  # tamper 32: the same wrong rendition on a pinned template and on its extra image, agreeing with each other and with
+  # bytes that match their checksum, so only the rendition pins can catch it. A lookup that errors counts as not FAILing
+  # (only a lookup that succeeds and finds nothing is a SKIP)
+  local has32 smax32=0 row32 iid32 tid32 xid32 aid32
+  if has32=$(psql_db mig -At -c "SELECT to_regclass('product_image') IS NOT NULL AND to_regclass('ir_model_data') IS NOT NULL") &&
+     { [ "$has32" != t ] || [ "$(psql_db src -At -c "SELECT to_regclass('product_image') IS NOT NULL")" != t ] ||
+       smax32=$(psql_db src -At -c "SELECT coalesce(max(id), 0) FROM product_image"); } &&
+     { [ "$has32" != t ] || row32=$(psql_db mig -At -F $'\t' -c "SELECT i.id, i.product_tmpl_id, d.module || '.' || d.name, a.id
+         FROM product_image i JOIN ir_model_data d ON d.model = 'product.template' AND d.res_id = i.product_tmpl_id
+         JOIN ir_attachment a ON a.res_model = 'product.image' AND a.res_id = i.id AND a.res_field = 'image_256'
+         WHERE i.id > $smax32 AND EXISTS (SELECT 1 FROM ir_attachment t WHERE t.res_model = 'product.template'
+           AND t.res_id = i.product_tmpl_id AND t.res_field = 'image_256')
+         ORDER BY i.id, d.module, d.name LIMIT 1"); }; then
+    IFS=$'\t' read -r iid32 tid32 xid32 aid32 <<< "${row32:-}"
+    if [ -n "$iid32" ]; then
+      echo "-- tamper 32: give template $tid32 ($xid32) and its extra image $iid32 image_128's file as image_256, in a scratch copy"
+      if db_tamper same-wrong-rendition "counts: -u children: product.product" "ir.attachment:missing:$xid32 template $tid32 image_256" \
+          "UPDATE ir_attachment a SET store_fname = s.store_fname, checksum = s.checksum, file_size = s.file_size FROM ir_attachment s
+            WHERE a.res_field = 'image_256' AND s.res_field = 'image_128' AND s.res_model = a.res_model AND s.res_id = a.res_id
+            AND ((a.res_model = 'product.template' AND a.res_id = $tid32) OR (a.res_model = 'product.image' AND a.res_id = $iid32))" &&
+         listed same-wrong-rendition "counts: -u children: product.product" "ir.attachment:missing:product.image $iid32 image_256" &&
+         listed same-wrong-rendition "counts: -u children: product.product" "ir.attachment:$aid32"; then :; else bad=$((bad + 1)); fi
+    else echo "-- tamper 32: SKIP, -u made no extra image with an image_256 file for a template holding one"; fi
+  else echo "-- tamper 32: the lookup failed, counted as not FAILing"; bad=$((bad + 1)); fi
   echo "manifest tampers not FAILing as required: $bad"
   return $bad
 }
@@ -917,6 +953,7 @@ reactivated=$(psql_db mig -At -c "SELECT count(*) FROM ir_cron WHERE active" 2>/
 echo "-- crons active after -u, before re-neutralize: ${reactivated:-?}"; cron_state mig > "$out/crons-after-u.txt" 2>&1
 stage neutralize-mig neutralize mig || die "mig is not neutralized after -u: nothing else may read or boot it"
 stage probe-mig probe_side mig mig "$image_id" dst /out/probe-src.json || verdict=1
+stage rendition-pins rendition_pins || verdict=1
 stage verify verify run > "$out/parity.txt" 2>&1; vrc=$?
 cat "$out/parity.txt"; [ $vrc -eq 0 ] || verdict=1
 if [ "$proof" = 1 ]; then stage cannot-pass-proof cannot_pass || verdict=1; fi

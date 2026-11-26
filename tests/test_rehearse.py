@@ -402,7 +402,8 @@ class TestVerifyArgs(unittest.TestCase):
         g = ("g_narrowings=/abs/n.tsv g_widenings=/abs/w.tsv g_signer=jane.doe" if gate
              else "g_narrowings= g_widenings= g_signer=")
         script = (f'docker() {{ printf "%s\\n" "$@" > {t}/args; }}\n' + function("verify") +
-                  f"\nhere={REPO} ou= out={t} work={t} p=x-rt db=x-rt-db srcimage_id=img memory=6g an=() {g}\nverify run\n")
+                  f"\nhere={REPO} ou= out={t} work={t} p=x-rt db=x-rt-db srcimage_id=img image_id=sha256:tgt memory=6g an=() {g}\n"
+                  "verify run\n")
         subprocess.run(["bash", "-c", script], capture_output=True, stdin=subprocess.DEVNULL, text=True)
         return text_of(os.path.join(t, "args")).splitlines()
 
@@ -413,6 +414,27 @@ class TestVerifyArgs(unittest.TestCase):
         self.assertEqual(args[args.index("--narrowings") + 1], "/gate/narrowings.tsv")
         self.assertEqual(args[args.index("--widenings") + 1], "/gate/widenings.tsv")
         self.assertEqual(args[args.index("--signer") + 1], "jane.doe")
+
+    def test_the_verifier_gets_the_rendition_pins_and_the_target_image_id(self):
+        # the pins name the image they were computed in; the verifier FAILs pins of another image, so it must know the -u's
+        for gate in (True, False):
+            args = self.verify_call(gate)
+            self.assertIn("--rendition-pins", args)
+            self.assertIn("--target-image", args)
+            self.assertEqual(args[args.index("--rendition-pins") + 1], "/out/rendition-pins.json")
+            self.assertEqual(args[args.index("--target-image") + 1], "sha256:tgt")
+
+    def test_the_pins_are_computed_in_the_target_image_offline(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        script = (f'docker() {{ printf "%s\\n" "$@" > {t}/args; }}\n' + function("rendition_pins") +
+                  f"\nhere={REPO} out={t} p=x-rt memory=6g image_id=sha256:tgt srcimage_id=sha256:src apath=/mnt/a0,/core "
+                  "envs=() mounts=()\nrendition_pins\n")
+        subprocess.run(["bash", "-c", script], capture_output=True, stdin=subprocess.DEVNULL, text=True)
+        args = text_of(os.path.join(t, "args")).splitlines()
+        self.assertEqual(args[args.index("--network") + 1], "none")
+        self.assertEqual(args[args.index("--entrypoint") + 2], "sha256:tgt")
+        self.assertEqual(args[-4:], ["/t/pin_renditions.py", "sha256:tgt", "/out/rendition-pins.json", "/mnt/a0,/core"])
 
     def test_without_a_gate_no_access_rows_and_no_signer(self):
         args = self.verify_call(False)
@@ -556,6 +578,22 @@ class TestCannotPassProof(unittest.TestCase):
                  for rel in ("w/victim", "w/victim.rehearsebak", "w/data/filestore/mig/ab/" + "a" * 40,
                              "w/outside/" + "c" * 40, "attachment.sql")}
         return p.stdout, files
+
+    def manifest_tampers(self, row_rc):
+        """manifest_tampers with psql stubbed: every lookup finds nothing, tamper 32's row lookup returns ROW_RC"""
+        stubs = ("psql_db() { case \"$*\" in *to_regclass*) echo t ;; *\"res_field = 'image_256'\"*) return " + str(row_rc) + " ;;"
+                 " esac; return 0; }\ndb_tamper() { return 0; }; listed() { return 0; }\n")
+        p = subprocess.run(["bash", "-c", stubs + function("manifest_tampers") + "manifest_tampers; echo rc=$?\n"],
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True)
+        return p.stdout
+
+    def test_tamper_32_counts_a_failed_lookup_and_skips_only_an_empty_one(self):
+        # (tampers 10, 12 and 15 count their own empty lookups as not FAILing: the stub's copy has none of their rows)
+        failed, empty = self.manifest_tampers(1), self.manifest_tampers(0)
+        self.assertIn("-- tamper 32: the lookup failed, counted as not FAILing", failed)
+        self.assertIn("-- tamper 32: SKIP, -u made no extra image with an image_256 file for a template holding one", empty)
+        self.assertIn("manifest tampers not FAILing as required: 4", failed)
+        self.assertIn("manifest tampers not FAILing as required: 3", empty)
 
     def test_tamper_1_never_moves_a_file_outside_the_filestore(self):
         out, files = self.tamper_1("../../../victim")  # a store_fname from the copy

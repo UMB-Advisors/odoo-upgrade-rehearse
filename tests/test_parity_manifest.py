@@ -809,6 +809,18 @@ class TestUChildren(PgCase):
     (missing) and on a new row it does not make (surplus); a surplus row is also unexplained in the counts line."""
     LABEL = "-u children: "
 
+    def setUp(self):
+        # the rendition pins of the test templates (tools/pin_renditions.py in a real run): set on the module, as main does
+        self.pins({"mod.donation": {f: f"sha-{f}" for f in self.FIELDS}})
+
+    def pins(self, templates, image="sha256:img", target="sha256:img"):
+        old = (pv.RENDITION_PINS, pv.TARGET_IMAGE) if hasattr(pv, "RENDITION_PINS") else None
+        pv.RENDITION_PINS = None if templates is None else {"image": image, "templates": templates}
+        pv.TARGET_IMAGE = target
+        if old is not None:
+            self.addCleanup(setattr, pv, "RENDITION_PINS", old[0])
+            self.addCleanup(setattr, pv, "TARGET_IMAGE", old[1])
+
     def run_u(self, src, dst, log="", counts=False):
         s, d = self.db(src), self.db(dst)
         run, ex = pv.Run(), self.explain(s, d, log)
@@ -993,7 +1005,7 @@ class TestUChildren(PgCase):
 
     def test_the_variant_image_and_files_u_makes_for_a_new_template_are_exact(self):
         res = self.prod(self.variant() + self.image())
-        self.assertPass(res, self.PL, 7)
+        self.assertPass(res, self.PL, 12)  # a variant, the template's five renditions, the extra image and its five
         self.assertEqual(self.line(res, "rows per model")["status"], "PASS", res)
 
     def test_a_variant_image_or_file_u_should_have_made_is_missing(self):
@@ -1017,12 +1029,56 @@ class TestUChildren(PgCase):
         self.assertFails(res, self.PL, "ir.attachment:72")
         self.assertFails(res, self.PL, "ir.attachment:missing:product.image 1 image_512")
 
+    def test_the_same_wrong_rendition_on_both_owners_is_missing(self):
+        # every rendition's sha1 is pinned from the target image's own code and the module's file, so one wrong rendition
+        # on the template and on its extra image alike (they agree with each other) is missing on both, and the extra
+        # image's file is surplus
+        for field in ("image_256", "image_1024"):
+            res = self.prod(self.variant() + self.image() + f"UPDATE ir_attachment SET checksum = 'sha-image_128' WHERE res_field = '{field}';")
+            self.assertFails(res, self.PL, f"ir.attachment:missing:mod.donation template 9 {field}")
+            self.assertFails(res, self.PL, f"ir.attachment:missing:product.image 1 {field}")
+            self.assertFails(res, self.PL, f"ir.attachment:{70 + self.FIELDS.index(field)}")
+
+    def test_a_pinned_templates_own_files_are_checked(self):
+        res = self.prod(self.variant() + self.image() + "UPDATE ir_attachment SET checksum = 'forged' WHERE id = 52;")
+        self.assertFails(res, self.PL, "ir.attachment:missing:mod.donation template 9 image_512")
+        # all five gone: the pin, not the target, says they belong there
+        res = self.prod(self.variant() + "DELETE FROM ir_attachment WHERE res_model = 'product.template';")
+        for f in self.FIELDS:
+            self.assertFails(res, self.PL, f"ir.attachment:missing:mod.donation template 9 {f}")
+        self.assertFails(res, self.PL, "product.image:missing:template 9 extra image 'Donation'")
+        # two files for one rendition
+        res = self.prod(self.variant() + self.image() + self.tmpl_files(first=80))
+        self.assertFails(res, self.PL, "ir.attachment:missing:mod.donation template 9 image_1920")
+
+    def test_a_template_with_image_files_and_no_pin_fails(self):
+        for templates in ({}, None):  # pins without this xmlid, or no pins at all
+            self.pins(templates)
+            res = self.prod(self.variant() + self.image())
+            self.assertFails(res, self.PL, "ir.attachment:missing:mod.donation template 9 has image files and no rendition pin")
+            self.assertFails(res, self.PL, "product.image:1")
+        # a template without image files needs no pin
+        self.pins({})
+        self.assertPass(self.run_u(self.PSRC, self.PDST + self.variant(), counts=True), self.PL, 1)
+
+    def test_pins_of_another_image_or_unreadable_pins_fail(self):
+        self.pins({"mod.donation": {f: f"sha-{f}" for f in self.FIELDS}}, target="sha256:other")
+        self.assertFails(self.prod(self.variant() + self.image()), self.PL,
+                         "ir.attachment:missing:rendition pins are for image sha256:img, not the target image sha256:other")
+        # even with nothing to pin: the run was given pins it cannot use
+        self.assertFails(self.run_u(self.PSRC, self.PDST + self.variant(), counts=True), self.PL,
+                         "ir.attachment:missing:rendition pins are for image sha256:img, not the target image sha256:other")
+        self.pins({})
+        pv.RENDITION_PINS = {"error": "pins.json missing or empty"}
+        self.assertFails(self.prod(self.variant() + self.image()), self.PL,
+                         "ir.attachment:missing:rendition pins unreadable: pins.json missing or empty")
+
     def test_variants_follow_the_templates_always_attribute_lines(self):
         attrs = ("INSERT INTO product_attribute VALUES (1, 'always'), (2, 'dynamic');"
                  "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true);"
                  "INSERT INTO product_template_attribute_value VALUES (3, 1, true), (4, 1, true), (5, 1, false);")
         res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="4") + self.image())
-        self.assertPass(res, self.PL, 8)  # two variants (the inactive value makes none), image, files
+        self.assertPass(res, self.PL, 13)  # two variants (the inactive value makes none), template files, image, files
         res = self.prod(attrs + self.variant(90, comb="3") + self.image())
         self.assertFails(res, self.PL, "product.product:missing:template 9 variant 4")
         res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="") + self.image())
@@ -1034,7 +1090,7 @@ class TestUChildren(PgCase):
         attrs = ("INSERT INTO product_attribute VALUES (1, 'always'), (2, 'dynamic');"
                  "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true), (2, 9, 2, true);"
                  "INSERT INTO product_template_attribute_value VALUES (3, 1, true), (4, 1, true), (5, 1, false), (6, 2, true);")
-        self.assertPass(self.prod(attrs + self.image()), self.PL, 6)  # image and files only
+        self.assertPass(self.prod(attrs + self.image()), self.PL, 11)  # template files, image and files only
         res = self.prod(attrs + self.variant(90, comb="3") + self.variant(91, comb="4") + self.image())
         self.assertFails(res, self.PL, "product.product:90")
         self.assertFails(res, self.PL, "product.product:91")

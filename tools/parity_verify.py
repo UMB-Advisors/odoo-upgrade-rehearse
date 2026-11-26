@@ -221,6 +221,14 @@ NEUTRALIZED = {("ir.cron", "active"): False, ("ir.mail_server", "active"): False
 # five Command.create rows, Monday to Friday, hour_from 8, hour_to 16, duration_hours 8): (module, xmlid) -> [(dayofweek,
 # hour_from, hour_to, duration_hours)]. A new calendar -u loads that is not here has its attendances unexplained.
 U_CALENDAR_DATA = {("mrp", "mrp_workcenter_calendar"): [(str(d), 8, 16, 8) for d in range(5)]}
+# image.mixin's renditions (20.0 odoo/addons/base/models/image_mixin.py): each a stored attachment of the record
+IMAGE_FIELDS = ("image_1920", "image_1024", "image_512", "image_256", "image_128")
+# the rendition pins (tools/pin_renditions.py, --rendition-pins): {"image": the Odoo image id they were computed in,
+# "templates": {"module.xmlid": {rendition: sha1}}}, the sha1 of every rendition of each product.template data record's
+# image, computed by that image's own image_process from the module's data file, never read from the target. TARGET_IMAGE
+# is the image id the -u ran in (--target-image); pins of another image are no pins. None: not given (main sets both)
+RENDITION_PINS = None
+TARGET_IMAGE = None
 # the migration stage that makes every internal user's primary calendar (OpenUpgrade calendar/20.0.1.1/post-migration.py)
 # mail_tracking (20.0: "Discuss Tracking", made by an OpenUpgrade rename of tracking out of mail) adds tracking_value_ids to what
 # mail.thread._message_create accepts: a tracking message made before it loads has no value
@@ -979,9 +987,13 @@ class Explain:
         """product.product, product.image and the image files, for the product.template rows -u created.
         - variants: one per combination of the active values of the template's create_variant='always' attribute lines
           (a template with none has one variant with an empty combination; one with a dynamic line has none);
+        - files (image.mixin, the fixed rendition set IMAGE_FIELDS): a template whose xmlid has a rendition pin holds
+          exactly one file per rendition, with the pinned sha1; a template with image files and no pin (or pins of
+          another image, or unreadable pins) FAILs, since nothing but the target could vouch for its files;
         - extra image (website_sale `_set_extra_image_from_main_image`, on a template written with an image_1920): when
-          website_sale is installed and the template has an image_1920 file, exactly one product.image named like the
-          template, sequence -1, made by -u, whose files are the template's own image files (same field, same sha1)."""
+          website_sale is installed and the template is pinned, exactly one product.image named like the template,
+          sequence -1, made by -u, with one file per rendition holding the pinned sha1 (not the template's: the same wrong
+          rendition on both owners would agree)."""
         if not table_exists(self.d, "product_product"):
             return
         templates = self._u_templates()
@@ -1027,14 +1039,32 @@ class Explain:
                 files[r[2]].append(r)
         site = q(self.d, "SELECT 1 FROM ir_module_module WHERE name = 'website_sale' AND state = 'installed'") \
             if table_exists(self.d, "ir_module_module") else []
-        for tid in templates if site and table_exists(self.d, "product_image") else []:
-            main = {r[0]: r[1] for r in q(self.d, "SELECT res_field, checksum FROM ir_attachment WHERE res_model = 'product.template' "
-                                                  "AND res_id = %s AND res_field LIKE 'image\\_%%'", (tid,))}
-            if "image_1920" not in main:
+        pins, bad_pins = RENDITION_PINS, None
+        if pins is not None and (not isinstance(pins, dict) or not isinstance(pins.get("templates"), dict)):
+            bad_pins = f"rendition pins unreadable: {pins.get('error') if isinstance(pins, dict) else repr(pins)}"
+        elif pins is not None and pins.get("image") != TARGET_IMAGE:
+            bad_pins = f"rendition pins are for image {pins.get('image')}, not the target image {TARGET_IMAGE}"
+        if bad_pins:
+            missing.append(f"ir.attachment:missing:{bad_pins}")
+        for tid in templates:
+            main = collections.defaultdict(list)
+            for r in q(self.d, "SELECT res_field, checksum FROM ir_attachment WHERE res_model = 'product.template' "
+                               "AND res_id = %s AND res_field LIKE 'image\\_%%'", (tid,)) if table_exists(self.d, "ir_attachment") else []:
+                main[r[0]].append(r[1])
+            tags = [f"{o[0]}.{o[1]}" for o in self.owner("dst", "product.template", tid) or []]
+            tag = next((t for t in tags if pins and not bad_pins and t in pins["templates"]), tags[0] if tags else None)
+            pin = None if bad_pins or pins is None else pins["templates"].get(tag)
+            if pin is None:
+                if main and not bad_pins:
+                    missing.append(f"ir.attachment:missing:{tag} template {tid} has image files and no rendition pin")
+                continue
+            expected += len(IMAGE_FIELDS)
+            missing += [f"ir.attachment:missing:{tag} template {tid} {f}" for f in IMAGE_FIELDS if main.get(f) != [pin.get(f)]]
+            if not (site and table_exists(self.d, "product_image")):
                 continue
             nm = q(self.d, "SELECT name FROM product_template WHERE id = %s", (tid,))[0][0]
             nm = nm.get("en_US") if isinstance(nm, dict) else nm
-            expected += 1 + len(main)
+            expected += 1 + len(IMAGE_FIELDS)
             hit = [r for r in images.get(tid, []) if r[2] == nm and r[3] == -1 and self._in_u(r[4])]
             if len(hit) != 1:
                 missing += [f"product.image:missing:template {tid} extra image {nm!r}"] if not hit else []
@@ -1043,15 +1073,14 @@ class Explain:
             img = hit[0][0]
             why[("product.image", img)] = f"extra image of product.template {tid} (website_sale) made by -u"
             surplus += [f"product.image:{r[0]}" for r in images.pop(tid) if r[0] != img]
-            got = [r for r in files.pop(img, []) if self._in_u(r[5])]
-            ok, _x, absent = self._multiset_diff([(r[3], r[4]) for r in got], list(main.items()))
-            pool = list(got)
-            for key in ok:
-                r = next(r for r in pool if (r[3], r[4]) == key)
-                pool.remove(r)
-                why[("ir.attachment", r[0])] = f"{key[0]} file of the extra image {img} of product.template {tid}, same sha1 as the template's"
-            surplus += [f"ir.attachment:{r[0]}" for r in pool]
-            missing += [f"ir.attachment:missing:product.image {img} {a[0]}" for a in absent]
+            want = {f: pin.get(f) for f in IMAGE_FIELDS}
+            for r in [r for r in files.pop(img, []) if self._in_u(r[5])]:
+                if r[3] in want and want[r[3]] and r[4] == want[r[3]]:
+                    del want[r[3]]
+                    why[("ir.attachment", r[0])] = f"{r[3]} file of the extra image {img} of {tag}, the pinned sha1"
+                else:
+                    surplus.append(f"ir.attachment:{r[0]}")
+            missing += [f"ir.attachment:missing:product.image {img} {f}" for f in want]
         surplus += [f"product.image:{r[0]}" for rs in images.values() for r in rs]
         surplus += [f"ir.attachment:{r[0]}" for rs in files.values() for r in rs]
         st["why"].update(why)
@@ -2277,8 +2306,18 @@ def main():
     ap.add_argument("--analysis", help="optional dir: merged-module-xmlids-dropped.csv, migration-manifest.json, "
                                        "upgrade_analysis/<module>/<version>/upgrade_analysis.txt")
     ap.add_argument("--removed-data", help="OpenUpgrade scripts path: its <module>/<version>/removed_data.md files")
+    ap.add_argument("--rendition-pins", help="tools/pin_renditions.py output for the target image: the sha1 of each "
+                                             "rendition of every product.template data record's image")
+    ap.add_argument("--target-image", help="the image id the -u ran in; rendition pins of another image FAIL")
     ap.add_argument("--json")
     o = ap.parse_args()
+    global RENDITION_PINS, TARGET_IMAGE
+    TARGET_IMAGE = o.target_image
+    if o.rendition_pins:
+        try:
+            RENDITION_PINS = load(o.rendition_pins) or {"error": f"{o.rendition_pins} missing or empty"}
+        except (OSError, ValueError) as e:
+            RENDITION_PINS = {"error": str(e)}
     try:
         signed_re(o.signer)
     except ValueError as e:
