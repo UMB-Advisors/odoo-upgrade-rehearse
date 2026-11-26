@@ -54,7 +54,8 @@ against the target:
                     each rendition of a product.template data record's image file, keyed by xmlid (webp images, missing files
                     and xmlids with conflicting images get no pin; known-limitations.md). A -u template with
                     image files and no pin FAILs; without the option no template is pinned
-  --target-image    the image id the -u ran in; pins computed in another image, or unreadable pins, FAIL
+  --target-image    the image id the -u ran in; pins computed in another image, or unreadable pins, FAIL, on a
+                    target without product_product too
 
 Retained records are verified id by id, not by raw counts. counts, audit, files and the access check's record ids compare ids, and a
 difference does not FAIL only when it is explained mechanically (class Explain):
@@ -1001,8 +1002,17 @@ class Explain:
         - extra image (website_sale `_set_extra_image_from_main_image`, on a template written with an image_1920): when
           website_sale is installed and the template is pinned, exactly one product.image named like the template,
           sequence -1, made by -u, with one file per rendition holding the pinned sha1 (not the template's: the same wrong
-          rendition on both owners would agree)."""
+          rendition on both owners would agree).
+        Pins of another image, or unreadable pins, FAIL even on a target without product_product."""
+        pins, bad_pins = RENDITION_PINS, None
+        if pins is not None and (not isinstance(pins, dict) or not isinstance(pins.get("templates"), dict)):
+            bad_pins = f"rendition pins unreadable: {pins.get('error') if isinstance(pins, dict) else repr(pins)}"
+        elif pins is not None and pins.get("image") != TARGET_IMAGE:
+            bad_pins = f"rendition pins are for image {pins.get('image')}, not the target image {TARGET_IMAGE}"
         if not table_exists(self.d, "product_product"):
+            if bad_pins:
+                st["lines"].append(("product.product, product.image and the image files", 0,
+                                    [f"ir.attachment:missing:{bad_pins}"], []))
             return
         templates = self._u_templates()
         why, missing, surplus, expected = {}, [], [], 0
@@ -1047,11 +1057,6 @@ class Explain:
                 files[r[2]].append(r)
         site = q(self.d, "SELECT 1 FROM ir_module_module WHERE name = 'website_sale' AND state = 'installed'") \
             if table_exists(self.d, "ir_module_module") else []
-        pins, bad_pins = RENDITION_PINS, None
-        if pins is not None and (not isinstance(pins, dict) or not isinstance(pins.get("templates"), dict)):
-            bad_pins = f"rendition pins unreadable: {pins.get('error') if isinstance(pins, dict) else repr(pins)}"
-        elif pins is not None and pins.get("image") != TARGET_IMAGE:
-            bad_pins = f"rendition pins are for image {pins.get('image')}, not the target image {TARGET_IMAGE}"
         if bad_pins:
             missing.append(f"ir.attachment:missing:{bad_pins}")
         for tid in templates:

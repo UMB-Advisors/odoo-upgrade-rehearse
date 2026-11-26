@@ -1073,6 +1073,18 @@ class TestUChildren(PgCase):
         self.assertFails(self.prod(self.variant() + self.image()), self.PL,
                          "ir.attachment:missing:rendition pins unreadable: pins.json missing or empty")
 
+    def test_pins_of_another_image_or_unreadable_pins_fail_without_product_product(self):
+        # a target with no product_product table: no template to check, but the run was still given pins it cannot use
+        self.pins({"mod.donation": {f: f"sha-{f}" for f in self.FIELDS}}, target="sha256:other")
+        self.assertFails(self.run_u("", ""), self.PL,
+                         "ir.attachment:missing:rendition pins are for image sha256:img, not the target image sha256:other")
+        pv.RENDITION_PINS = {"error": "pins.json missing or empty"}
+        self.assertFails(self.run_u("", ""), self.PL, "ir.attachment:missing:rendition pins unreadable: pins.json missing or empty")
+        # usable pins, or none, add no line there
+        for templates in ({"mod.donation": {f: f"sha-{f}" for f in self.FIELDS}}, None):
+            self.pins(templates)
+            self.assertEqual([r for r in self.run_u("", "") if r["check"].startswith(self.LABEL + self.PL)], [])
+
     def test_variants_follow_the_templates_always_attribute_lines(self):
         attrs = ("INSERT INTO product_attribute VALUES (1, 'always'), (2, 'dynamic');"
                  "INSERT INTO product_template_attribute_line VALUES (1, 9, 1, true);"
