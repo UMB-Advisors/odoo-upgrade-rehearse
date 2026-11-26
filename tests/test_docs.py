@@ -87,6 +87,9 @@ class TestDocs(unittest.TestCase):
         self.assertIn("the same wrong image_256 rendition on a template and its extra image", text)
         self.assertIn("**PASS**: 34 pass, 0 fail, 4 skip, 6 info", text)
         self.assertNotIn("tampers 8 and 9 SKIP (", text)
+        # the tool has no release yet: the older rows are from its first revision, not "an earlier release"
+        self.assertNotIn("earlier release", text)
+        self.assertIn("the other two are from the repository's first revision and were not rerun", text)
 
     def test_verifier_docstring_names_the_pin_options(self):
         doc = ast.get_docstring(ast.parse(read("tools", "parity_verify.py")))

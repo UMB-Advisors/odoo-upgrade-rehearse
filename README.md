@@ -228,8 +228,8 @@ bin/odoo-upgrade-rehearse --label demo --dump demo-nd/demo.dump --filestore demo
 ```
 
 These are the results on odoo:19.0-20260723 to odoo:20.0 (image 0550719a), using an OpenUpgrade 20.0
-checkout with the modules `contacts,mail,account,sale_management,stock,website`. The first row was run
-with this release; the other two come from an earlier release, which had four checks fewer.
+checkout with the modules `contacts,mail,account,sale_management,stock,website`. The first row was rerun
+at this revision; the other two are from the repository's first revision and were not rerun.
 
 | Database | Parity | Cannot-pass proof | Why |
 |---|---|---|---|
