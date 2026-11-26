@@ -48,10 +48,11 @@ Checks implemented today (each reports PASS/FAIL):
 The probe checks fail closed: a missing probe file, an empty matrix, page list or
 product list is FAIL, never SKIP.
 
-Image renditions of templates that -u creates or updates (counts: -u children) are checked against pins, never
+Image renditions of product templates that -u creates (counts: -u children) are checked against pins, never
 against the target:
   --rendition-pins  tools/pin_renditions.py output, computed inside the target image with no database: the sha1 of
-                    each rendition of every product.template data record's image, keyed by xmlid. A -u template with
+                    each rendition of a product.template data record's image file, keyed by xmlid (webp images, missing files
+                    and xmlids with conflicting images get no pin; known-limitations.md). A -u template with
                     image files and no pin FAILs; without the option no template is pinned
   --target-image    the image id the -u ran in; pins computed in another image, or unreadable pins, FAIL
 
