@@ -48,6 +48,13 @@ Checks implemented today (each reports PASS/FAIL):
 The probe checks fail closed: a missing probe file, an empty matrix, page list or
 product list is FAIL, never SKIP.
 
+Image renditions of templates that -u creates or updates (counts: -u children) are checked against pins, never
+against the target:
+  --rendition-pins  tools/pin_renditions.py output, computed inside the target image with no database: the sha1 of
+                    each rendition of every product.template data record's image, keyed by xmlid. A -u template with
+                    image files and no pin FAILs; without the option no template is pinned
+  --target-image    the image id the -u ran in; pins computed in another image, or unreadable pins, FAIL
+
 Retained records are verified id by id, not by raw counts. counts, audit, files and the access check's record ids compare ids, and a
 difference does not FAIL only when it is explained mechanically (class Explain):
   gone    the id has an xmlid of an installed module on the source AND upgrade.log shows

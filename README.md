@@ -132,6 +132,8 @@ verdict, but that verdict does not prove the build your production runs.
   the machine that ran it.
 - **Signing, payments, e-invoicing or any other integration against the outside world.** Those are
   neutralized on purpose.
+- **Known limitations of the parity gate** are listed in [known-limitations.md](known-limitations.md): the
+  shapes it does not catch yet (false PASS) and the ones it reports wrongly (false FAIL).
 - **Known limitation:** the company-dependent check reads values per record, and does not yet consult the
   id explanations. A record the upgrade deletes on purpose therefore shows up there as "missing", even
   when the counts line explains it.

@@ -18,7 +18,7 @@ open in this release.
 | 5 | Variant exclusions are not filtered | false PASS |
 | 6 | Whether a `-u` template gets an extra image follows website_sale's state on the target and the presence of its table (each rendition's content is pinned from the target image's data files) | false PASS (plausible) |
 | 7 | An image with no content passes | false PASS |
-| 8 | An extra image's name and sequence are not compared | false PASS (plausible) |
+| 8 | An extra image is matched by its name, which must equal the template's name on the target, and by sequence -1, so a migration that renames the template and its extra image together still passes | false PASS (plausible) |
 | 9 | A planted xmlid exempts a surplus `ir.access` row from being explained | false PASS |
 | 10 | The target's group graph (implied groups) is accepted as the reference | false PASS |
 | 11 | A company context that exists only on the target is not flagged; primary-company coverage of the company-context line is missing | false PASS |
@@ -35,15 +35,18 @@ open in this release.
 | # | Shape | Effect |
 |---|---|---|
 | 19 | `move_aside` does not move root ancestors, so the tamper-1 race is closed only for the leaf and the shard | false PASS on the tamper proof |
-| 20 | A failed proof-selector query is read as SKIP instead of FAIL (tampers 1-31; tamper 32 counts it as not FAILing) | false PASS on the tamper proof |
+| 20 | A failed proof-selector query is read as SKIP instead of FAIL (tampers 1-31). Tamper 32 counts a failed lookup on the migrated copy as not FAILing, but a failed `product_image` lookup on the source is read as "no extra images on the source", so every extra image counts as made by `-u` | false PASS on the tamper proof |
 | 21 | The tracking cutoff compares the transaction start (`create_date`) with a log line; telling per-write availability needs a captured write log | unclear |
 | 22 | Two checks fail closed on a correct migration | false FAIL |
 | 23 | Attendance name, `week_type` and sequence are not compared | false PASS |
 | 24 | Per-operation origin picks admit names that no scan order writes (group, model, domain and operations stay exact) | false PASS |
 | 25 | One more check fails closed on a correct migration | false FAIL |
-| 26 | A `-u` template with image files has no rendition pin when its image is not a `file=` of an XML data record (set from code, a webp image, or two different images for one xmlid), and then FAILs | false FAIL |
+| 26 | A `-u` template with image files has no rendition pin when its image is not a `file=` of an XML data record (set from code, a webp image, or two different images for one xmlid, counting demo data and addons that are not installed), and then FAILs | false FAIL |
 | 27 | Rendition pins are computed with the target image's own `image_process`: they check what `-u` stored, not Odoo's resize code itself | out of scope |
-| 28 | The demo copy has no website_sale, so tampers 23-26 and 32 SKIP on it; their proof needs a copy that has it | no proof on the demo copy |
+| 28 | On the demo copy tampers 23-24 SKIP because `-u` made no variant for a new template without attribute lines, and tampers 25-26 and 32 SKIP because `-u` made no extra image; their proof needs a copy where `-u` makes both | no proof on the demo copy |
+| 29 | A `-u` template with no rendition pin and no image files is not checked, so a migration that drops every image file of a template whose image cannot be pinned (row 26) still passes | false PASS (plausible) |
+| 30 | A rendition pin entry that is not a mapping (for example a string) stops the verifier with an exception before any verdict line | fails closed, no report |
+| 31 | Tamper 32 copies the image_128 file over image_256; when a template's two renditions are identical, that changes nothing and the tamper cannot FAIL | false PASS on the tamper proof |
 
 ## Planted rows
 
