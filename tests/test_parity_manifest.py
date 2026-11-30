@@ -368,7 +368,7 @@ class TestManifestClassification(PgCase):
                          [f"ir.access:{i}" for i in (10, 11, 12, 13, 14, 15, 16, 17, 18)], res)
 
     def test_a_forged_migrated_from_v19_name_does_not_explain_a_row(self):
-        # B1: the name alone explains nothing. Each forged row names real custom origins, and each differs from what
+        # the name alone explains nothing. Each forged row names real custom origins, and each differs from what
         # they derive in exactly one respect: group, domain, operation
         for fake in ("(15, 'Migrated from v19 (custom acl)', 8, 1, NULL, 'r')",              # unrelated group
                      "(15, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[forged]', 'u')",  # foreign domain
@@ -383,12 +383,12 @@ class TestManifestClassification(PgCase):
                      f" (16, 'Migrated from v19 (custom rule, custom acl)', 7, 1, '[x]', 'u', {NEW});")
         self.assertEqual(self.line(self.counts(self.GROUPS + self.ACL_SRC, ok, self.BASE_END), "rows per model")["status"],
                          "PASS")  # the two rows ir_access() makes: the derivable twin of the forged rows
-        # H1(a): one unrestricted 'ru' row, though the custom write rule restricts the write to [x]
+        # one unrestricted 'ru' row, though the custom write rule restricts the write to [x]
         a = head + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});"
         self.assertEqual(self.line(self.counts(self.GROUPS + self.ACL_SRC, a, self.BASE_END), "rows per model")
                          ["data"]["unexplained"], ["ir.access:15"])
 
-    # ---- migrated access, derived exactly (H1)
+    # ---- migrated access, derived exactly
     def access_verdict(self, src, dst, log=BASE_END, extra=""):
         users = "CREATE TABLE res_groups_users_rel (gid int, uid int);"
         s, d = self.db(self.GROUPS + src + users), self.db(dst + users)
@@ -420,15 +420,15 @@ class TestManifestClassification(PgCase):
         self.assertEqual(r["status"], "FAIL", r)
         self.assertIn("unexpected ir.access:16", r["detail"])
 
-    def test_h1_an_operation_a_source_rule_restricts_is_not_unrestricted(self):
-        # H1(a): 'ru' with no domain, though the custom write rule limits the write to [x]
+    def test_an_operation_a_source_rule_restricts_is_not_unrestricted(self):
+        # 'ru' with no domain, though the custom write rule limits the write to [x]
         head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
         r = self.access_verdict(self.ACL_SRC, head + f"INSERT INTO ir_access VALUES (15, 'Migrated from v19 (custom acl)', 7, 1, NULL, 'ru', {NEW});")
         self.assertEqual(r["status"], "FAIL", r)
         self.assertIn("unexpected ir.access:15", r["detail"])
 
-    def test_h1_a_rule_without_a_granting_acl_makes_no_row(self):
-        # H1(b): a custom rule on create for group 7, but no ACL grants create to 7 (or anyone): ir_access() skips the key
+    def test_a_rule_without_a_granting_acl_makes_no_row(self):
+        # a custom rule on create for group 7, but no ACL grants create to 7 (or anyone): ir_access() skips the key
         src = self.ACL_SRC + "INSERT INTO ir_rule VALUES (20, 'rule only', 1, true, '[z]', true, false, false, false);" \
                              "INSERT INTO rule_group_rel VALUES (20, 7);"
         head = self.ACL_DST.split("INSERT INTO ir_access VALUES")[0]
@@ -437,8 +437,8 @@ class TestManifestClassification(PgCase):
                                 + f", (17, 'Migrated from v19 (rule only)', 7, 1, '[z]', 'c', {NEW});")
         self.assertEqual((r["status"], r["data"]["unexpected"][0][:12]), ("FAIL", "ir.access:17"), r)
 
-    def test_h1_a_module_acl_padded_with_an_unrelated_custom_origin_is_no_row(self):
-        # H1(c): a module ACL for group 8 (no custom ACL or rule for it): ir_access() makes nothing for group 8, so a
+    def test_a_module_acl_padded_with_an_unrelated_custom_origin_is_no_row(self):
+        # a module ACL for group 8 (no custom ACL or rule for it): ir_access() makes nothing for group 8, so a
         # row naming it with an unrelated custom origin is a forgery, not a migration
         src = self.ACL_SRC + ("INSERT INTO ir_model_access VALUES (21, 'module acl8', 1, 8, true, false, true, false, false);"
                               "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.model.access', 21, 'mod', 'acl8');")
@@ -448,7 +448,7 @@ class TestManifestClassification(PgCase):
                                 + f", (17, 'Migrated from v19 (module acl8, custom acl)', 8, 1, NULL, 'r', {NEW});")
         self.assertEqual((r["status"], r["data"]["unexpected"][0][:12]), ("FAIL", "ir.access:17"), r)
 
-    def test_h1_a_null_res_id_among_module_xmlids_changes_what_ir_access_reads(self):
+    def test_a_null_res_id_among_module_xmlids_changes_what_ir_access_reads(self):
         # custom_record() is `id NOT IN (...)`: one NULL res_id in ir_model_data makes it NULL, so every ACL is manual and
         # every rule is left out: ACL 5 now gives group 7 an unrestricted 'ru' row and rule 8 gives nothing
         src = self.ACL_SRC + "INSERT INTO ir_model_data (model, res_id, module, name) VALUES ('ir.rule', NULL, 'mod', 'broken');"
@@ -459,14 +459,14 @@ class TestManifestClassification(PgCase):
             "PASS")
 
     def test_a_log_line_that_only_ends_like_the_base_stage_does_not_start_it(self):
-        # B5: the stage line is anchored to the migration logger; a message that merely ends with its text is not it
+        # the stage line is anchored to the migration logger; a message that merely ends with its text is not it
         for line in ("note: module base: Running upgrade [$20.0.1.3] end-migration\n",
                      "2026-11-14 20:00:20,000 1 INFO mig some.other.logger: module base: Running upgrade [$20.0.1.3] end-migration\n"):
             res = self.counts(self.GROUPS + self.ACL_SRC, self.ACL_DST, line)
             self.assertIn("ir.access:10", self.line(res, "rows per model")["data"]["unexplained"], (line, res))
 
     def test_an_origin_name_with_a_comma_is_split_by_the_names_the_source_has(self):
-        # B4: 'Migrated from v19 (a, b)' may be one origin named 'a, b'; it is explained when the split names real origins
+        # 'Migrated from v19 (a, b)' may be one origin named 'a, b'; it is explained when the split names real origins
         src = (self.GROUPS + self.ACL_SRC).replace("'custom acl'", "'custom, acl'")
         dst = self.ACL_DST.replace("custom rule, custom acl", "custom rule, custom, acl").replace("(custom acl)", "(custom, acl)")
         res = self.counts(src, dst, self.BASE_END)
@@ -476,7 +476,7 @@ class TestManifestClassification(PgCase):
         self.assertIn("ir.access:10", self.line(res, "rows per model")["data"]["unexplained"], res)  # 'other' is no origin
 
     def test_splitting_an_origin_list_is_not_exponential(self):
-        # B4: names 'a', 'a, a', ... make every prefix a candidate; an unknown last token must not cost 2**n lookups
+        # names 'a', 'a, a', ... make every prefix a candidate; an unknown last token must not cost 2**n lookups
         class Counted(set):
             calls = 0
 
@@ -495,7 +495,7 @@ class TestManifestClassification(PgCase):
         self.assertEqual(pv.Explain._origin_names(", ".join(sorted(known)), known), [frozenset(known)])
 
     def test_a_cascade_fk_to_module_data_is_no_owner_of_a_new_row(self):
-        # B2: a new owner-less row whose cascade FK points at module data (an ir.filters row with action_id on a module
+        # a new owner-less row whose cascade FK points at module data (an ir.filters row with action_id on a module
         # action) FAILs; a (model, res_id) message of module data stays explained
         src = f"INSERT INTO x_thing VALUES (1, {OLD});"
         parent = (f"INSERT INTO x_thing VALUES (1, {OLD}), (9, {NEW});"
@@ -540,7 +540,7 @@ class TestManifestClassification(PgCase):
         pv.check_counts(run, s, d, pv.Explain(s, d, None, None, {}), {})
         self.assertEqual(self.line(run.results, "rows per model")["status"], "FAIL")
 
-    # ---- a model whose _table is not model_table(): the probe's tables map names it (tamper a5)
+    # ---- a model whose _table is not model_table(): the probe's tables map names it
     CUSTOM = ("CREATE TABLE x_custom_t (id int PRIMARY KEY, create_date timestamp);"
               "INSERT INTO ir_model (model, transient) VALUES ('x.custom', false);")
     CUSTOM_TABLES = ({"x.custom": "x_custom_t"}, {"x.custom": "x_custom_t"})

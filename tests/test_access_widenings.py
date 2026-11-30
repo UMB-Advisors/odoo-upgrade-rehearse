@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import parity_verify as pv  # noqa: E402
 
 TITLE = "no widening: effective access per role"
-UNTESTED = "company contexts NOT tested"  # decision 15 #4: an INFO line on every run
+UNTESTED = "company contexts NOT tested"  # the untested company contexts: an INFO line on every run
 SIGNER = "jane.doe"
 PROPOSED = "Accept. decided-by: proposed by a reviewer 2026-11-14; sign-off owed"
 SIGNED = "Accept. decided-by: jane.doe 2026-11-15"
@@ -181,7 +181,7 @@ class TestCompanyContexts(Base):
         self.assertIn("8@2/mail.message/create", res["detail"])
 
     def test_a_company_context_is_covered_by_its_own_row_only_not_by_its_uid_row(self):
-        # tightened (decision 15 #4): UID@CID matches UID@CID or *, never the UID row, which is the
+        # UID@CID matches UID@CID or *, never the UID row, which is the
         # user's default context. A signed UID row no longer covers the company context it used to cover.
         res = self.company_verdict([("mail.message", "create", "8@2", 1, SIGNED)], [1, 2])
         self.assertEqual(res["status"], "PASS", res)
@@ -191,7 +191,7 @@ class TestCompanyContexts(Base):
             self.assertIn("8@2/mail.message/create", res["detail"])
 
     def test_one_row_bounds_a_record_once_across_the_contexts_that_reach_it(self):
-        # C2 double count: roles 8 and 8@2 both gain records 2 and 3, and a * row bounds them at 2. That is 2
+        # no double count: roles 8 and 8@2 both gain records 2 and 3, and a * row bounds them at 2. That is 2
         # distinct records (PASS), not 2 + 2 (a false over-bound FAIL); a bound of 1 still FAILs
         src, mig = self.snap([1]), self.snap([1, 2, 3])
         mig["access"]["8"]["mail.message"]["create"] = [True, [[1, 1], [2, 3]]]
@@ -205,7 +205,7 @@ class TestCompanyContexts(Base):
             self.assertEqual(res["status"], status, (bound, res))
 
     def test_two_users_or_two_operations_gaining_one_record_still_count_twice(self):
-        # C2 collapses one user's contexts only: users 8 and 9 each gaining record 2 are 2 widenings under a * row, and so
+        # the dedupe collapses one user's contexts only: users 8 and 9 each gaining record 2 are 2 widenings under a * row, and so
         # are create and write of one user on record 2 under an op-* row
         for grants, row in (({(8, "mail.message", "create"): [1, 2], (9, "mail.message", "create"): [1, 2]},
                              ("mail.message", "create", "*")),
@@ -236,7 +236,7 @@ class TestCompanyContexts(Base):
             self.assertEqual(res["status"], status, (bound, res))
 
     def test_the_company_contexts_not_tested_are_named_on_their_own_line(self):
-        # decision 15 #4: a PASS says which company contexts it did not test, and which UID@CID roles it did
+        # a PASS says which company contexts it did not test, and which UID@CID roles it did
         run = pv.Run()
         rules = pv.AccessRules(pv.read_narrowings(self.tsv([])),
                                pv.read_widenings(self.tsv([("mail.message", "create", "8@2", 1, SIGNED)]), SIGNER), SIGNER)

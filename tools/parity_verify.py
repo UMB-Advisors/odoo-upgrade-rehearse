@@ -2123,7 +2123,7 @@ def check_effective_access(run, sp, dp, narrowings, renames=None, ex=None):
             f"{len(errors)} errors)" if widened or gaps or errors else None,
             data={"widened": [w[4] for w in widened], "unrowed": unrowed, "unsigned": unsigned, "signed": signed,
                   "over": over, "errors": errors, "unresolved": unresolved, "gone": gone, "successors": successors})
-    # decision 15 #4: a PASS of this check says which company contexts it did not test (the probe runs each company of a
+    # a PASS of this check says which company contexts it did not test (the probe runs each company of a
     # user with several alone, as UID@CID; it does not run the primary company first of a selection, nor enabled subsets)
     company_roles = sorted({str(r) for r in sp["roles"] if "@" in str(r)})
     run.add("access", f"company contexts NOT tested: primary-company selection (a company first of several) and enabled "
