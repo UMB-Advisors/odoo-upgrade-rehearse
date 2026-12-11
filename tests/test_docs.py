@@ -93,6 +93,10 @@ class TestDocs(unittest.TestCase):
         # every results row is rerun at the current revision; unrerun rows were dropped before publishing
         self.assertIn("rerun at this revision", text)
         self.assertNotIn("were not rerun", text)
+        table = text.split("| Database | Parity |", 1)[1].split("\n\n", 1)[0]
+        rows = [l for l in table.splitlines()[2:] if l.startswith("|")]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertTrue(rows[0].startswith("| `DEMO=0` + seed, `examples/demo/gate.conf` |"), rows[0])
 
     def test_verifier_docstring_names_the_pin_options(self):
         doc = ast.get_docstring(ast.parse(read("tools", "parity_verify.py")))

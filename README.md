@@ -234,7 +234,7 @@ checkout with the modules `contacts,mail,account,sale_management,stock,website`,
 |---|---|---|---|
 | `DEMO=0` + seed, `examples/demo/gate.conf` | **PASS**: 34 pass, 0 fail, 4 skip, 6 info | **held**: each tamper that ran FAILed its own check line, then the restored copy PASSed again; tampers 8, 9 and 17-32 SKIP (no restricted page, no subscriptions, no custom ACL, and `-u` made none of the child rows they need) | 5 access narrowings that 20.0's rules make are documented in `examples/demo/narrowings.tsv`, each citing the 20.0 file that removes the access |
 
-**Why a run with Odoo demo data FAILs.** Without the gate file the same run FAILs on the 5 undocumented narrowings. With Odoo demo data loaded it FAILs for two more reasons, both real effects of upgrading a database that carries demo data:
+**Why a run with Odoo demo data FAILs.** These two runs were observed at the repository's first revision and are not rerun here. Without the gate file the same run FAILed on the 5 undocumented narrowings. With Odoo demo data loaded it FAILed for two more reasons, both real effects of upgrading a database that carries demo data:
 
 - **Demo records disappear.** `-u` deletes 19.0 demo records that 20.0 no longer ships. Some of those
   deletes fail on a foreign key, yet the record's chatter messages are already gone while the record
