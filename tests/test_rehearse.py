@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """bin/odoo-upgrade-rehearse argument and gate-file handling, against a docker stub (no daemon is touched).
 
 What must hold, or a PASS means nothing:

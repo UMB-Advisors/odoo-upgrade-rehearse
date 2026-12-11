@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """parity_verify reads OpenUpgrade removed_data.md files.
 
 A gone source row is explained by a removed_data.md only when BOTH hold: it matches a documented

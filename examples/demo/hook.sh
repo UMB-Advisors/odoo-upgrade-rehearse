@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Example gate hook (gate file hook=): sourced by bin/hooks.sh in a subshell after the parity verifier, with the
 # run's psql_db available. hook() must return (never exit); a non-zero return FAILs the run.
 # The business check here: every sale order and invoice keeps its state, by id, across the upgrade.

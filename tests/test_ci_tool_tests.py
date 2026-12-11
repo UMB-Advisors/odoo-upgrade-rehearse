@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """tests/run-tests.sh verdict: a green run means every test ran. The script is copied into a temp tree whose
 tests/ holds a small fake suite (one passing test_neutralize_sql test plus the case under test), so this runs no
 database and does not recurse into the real suite."""

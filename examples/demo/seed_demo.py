@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Piped into `odoo shell` by make-demo-db.sh: synthetic records that no module owns (no xmlid), so the
 # rehearsal's cannot-pass proof has non-module targets. Demo data only; prints ids and counts, never values.
 import base64

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # odoo-upgrade-rehearse: rehearse an Odoo upgrade on a neutralized, isolated COPY and prove parity.
 #
 # dump + filestore -> internal-only docker network (egress checked) -> neutralize -> clone src->mig

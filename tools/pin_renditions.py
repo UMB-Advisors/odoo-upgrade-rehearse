@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Rendition pins: the sha1 of every image.mixin rendition of each product.template data record's image.
 
 Runs inside the TARGET image (the one the -u runs in), with no database: python3 -I pin_renditions.py IMAGE_ID OUT.json

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """move_aside.py (tamper 1): the file moved aside is the file that was checked, or nothing moves.
 
 The race: the old tamper 1 checked the filestore path (-f, ! -L, realpath) and then ran `mv` on the same path. A

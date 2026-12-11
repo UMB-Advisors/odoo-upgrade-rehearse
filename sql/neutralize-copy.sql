@@ -1,4 +1,5 @@
 -- Neutralize a restored copy of a production database before anything boots on it.
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Run before a copy's first boot AND after every module update (-u), before any
 -- cron may run. Idempotent; every optional table is guarded with to_regclass.
 -- Usage: psql -v ON_ERROR_STOP=1 -d <copy> -f sql/neutralize-copy.sql

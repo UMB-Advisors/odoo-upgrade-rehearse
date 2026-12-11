@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """The README links the known limitations, each limitation row keeps its number, its effect and the facts checked
 against the code, and the verifier's docstring documents its rendition pin options."""
 import ast
@@ -89,7 +90,9 @@ class TestDocs(unittest.TestCase):
         self.assertNotIn("tampers 8 and 9 SKIP (", text)
         # the tool has no release yet: the older rows are from its first revision, not "an earlier release"
         self.assertNotIn("earlier release", text)
-        self.assertIn("the other two are from the repository's first revision and were not rerun", text)
+        # every results row is rerun at the current revision; unrerun rows were dropped before publishing
+        self.assertIn("rerun at this revision", text)
+        self.assertNotIn("were not rerun", text)
 
     def test_verifier_docstring_names_the_pin_options(self):
         doc = ast.get_docstring(ast.parse(read("tools", "parity_verify.py")))

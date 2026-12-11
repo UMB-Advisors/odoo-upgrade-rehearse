@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Pre-flight for a rehearsal: is every module installed in the dump on the addons path?
 
     preflight_modules.py ADDONS_PATH SERIES INSTALLED_FILE [--apriori APRIORI.py] [--manifest MANIFEST.json]

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Failure list of one 19 -> 20 rehearsal (bin/upgrade20-rehearse, stage failure-list).
 
     failure_list.py OUT TARGET

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """tools/pin_renditions.py: the rendition pins come from the modules' own data files and the image's own image_process.
 
 What must hold, or a pin vouches for nothing:

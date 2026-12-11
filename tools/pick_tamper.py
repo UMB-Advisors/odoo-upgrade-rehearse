@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Choose tamper targets for the probe cannot-pass proofs (prints ids/names only).
 
     pick_tamper.py cell PROBE_JSON       -> "MODEL OP ROLE GROUP": a cell ROLE is denied at model

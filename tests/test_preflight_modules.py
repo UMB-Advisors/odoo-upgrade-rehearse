@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """preflight_modules.py: OpenUpgrade apriori merges/renames are expected, anything else missing FAILs.
 
 DB-free. A module installed on the copy but absent from the target addons path is expected only if

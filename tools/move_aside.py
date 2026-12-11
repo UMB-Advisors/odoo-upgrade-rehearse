@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Move one filestore file aside and back, without trusting a check made before the move (tamper 1).
 
     move_aside.py aside ROOT NAME   ROOT/NAME (NAME = xx/<40 hex>) -> ROOT/NAME.rehearsebak

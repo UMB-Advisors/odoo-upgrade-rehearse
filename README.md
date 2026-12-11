@@ -228,20 +228,17 @@ bin/odoo-upgrade-rehearse --label demo --dump demo-nd/demo.dump --filestore demo
 ```
 
 These are the results on odoo:19.0-20260723 to odoo:20.0 (image 0550719a), using an OpenUpgrade 20.0
-checkout with the modules `contacts,mail,account,sale_management,stock,website`. The first row was rerun
-at this revision; the other two are from the repository's first revision and were not rerun.
+checkout with the modules `contacts,mail,account,sale_management,stock,website`, rerun at this revision.
 
 | Database | Parity | Cannot-pass proof | Why |
 |---|---|---|---|
 | `DEMO=0` + seed, `examples/demo/gate.conf` | **PASS**: 34 pass, 0 fail, 4 skip, 6 info | **held**: each tamper that ran FAILed its own check line, then the restored copy PASSed again; tampers 8, 9 and 17-32 SKIP (no restricted page, no subscriptions, no custom ACL, and `-u` made none of the child rows they need) | 5 access narrowings that 20.0's rules make are documented in `examples/demo/narrowings.tsv`, each citing the 20.0 file that removes the access |
-| `DEMO=0` + seed, no gate file | FAIL: 29 pass, 1 fail | not judged (needs a PASS baseline) | the same 5 narrowings, undocumented |
-| with Odoo demo data | FAIL: 23 pass, 7 fail | not judged | see below |
 
-**Why the run with demo data FAILs.** Two real effects of upgrading a database that carries demo data:
+**Why a run with Odoo demo data FAILs.** Without the gate file the same run FAILs on the 5 undocumented narrowings. With Odoo demo data loaded it FAILs for two more reasons, both real effects of upgrading a database that carries demo data:
 
 - **Demo records disappear.** `-u` deletes 19.0 demo records that 20.0 no longer ships. Some of those
-  deletes fail on a foreign key, yet the record's chatter messages are already gone (for example
-  messages 322 and 323, whose partners 24 and 32 survive). The verifier reports them as unexplained deletions.
+  deletes fail on a foreign key, yet the record's chatter messages are already gone while the record
+  survives. The verifier reports them as unexplained deletions.
 - **Access gains for the demo user.** The demo user gains access in 20.0 to `sale.order`, `mail.message`,
   `mail.activity` and `res.users`. These are widenings, and only a signed row in your widenings file can
   accept them.
@@ -280,5 +277,7 @@ test skips, so a green run means every test ran. CI (`.github/workflows/ci.yml`)
 | `examples/demo/` | the worked example |
 
 ## License
+
+Copyright UMB Advisors.
 
 AGPL-3.0-or-later, the same as OpenUpgrade. See `LICENSE`.

@@ -3,3 +3,4 @@ __pycache__/
 /out/
 *.dump
 *.tar.gz
+.ruff_cache/

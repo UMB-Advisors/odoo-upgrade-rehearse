@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """HTTP probe for an Odoo upgrade rehearsal: run in a container on the run's network.
 
     http_probe.py BASE_URL DB SECRET_DIR PLAN_JSON OUT_JSON

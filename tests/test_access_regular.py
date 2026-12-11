@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """users per group: OpenUpgrade's base 20.0.1.3 group_user_regular insert.
 
 A target-only (uid, base.group_user_regular) row is INFO, not FAIL, only when ALL hold:

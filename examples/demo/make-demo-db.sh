@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Build an Odoo demo database to rehearse on: a pg_dump -Fc file and a filestore tarball, no real data.
 #
 #   examples/demo/make-demo-db.sh OUTDIR [IMAGE] [MODULES]
