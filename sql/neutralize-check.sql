@@ -1,6 +1,6 @@
--- Fail-closed check that a copy is neutralized. Run right
+-- Fail-closed check that a copy is neutralized.
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- after sql/neutralize-copy.sql, both before first boot and after every -u.
+-- Run right after sql/neutralize-copy.sql, both before first boot and after every -u.
 -- Exits non-zero (ON_ERROR_STOP) naming each failed check with a count; never prints values.
 -- Usage: psql -v ON_ERROR_STOP=1 -d <copy> -f sql/neutralize-check.sql
 \set QUIET on
