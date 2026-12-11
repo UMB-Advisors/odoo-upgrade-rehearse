@@ -100,11 +100,25 @@ def _plain(v):
     return v
 
 
+# Odoo 20 evaluates some record rules record by record, each with a nested access check on a related
+# record, so one _filtered_access call grows quadratically with its batch (16,000 account.move.line ids
+# took over 60 s for one user). Record checks are independent, so asking in chunks changes no answer.
+ACCESS_CHUNK = 2000
+
+
 def _filtered(M, ids, op):
     """Accessible ids, and the ids whose record-level check raises on their own.
 
-    A raising set is split in halves until each part resolves or is one record, so
-    a record that makes the whole check raise cannot hide the access of the rest."""
+    Asked ACCESS_CHUNK ids at a time. A raising set is split in halves until each part
+    resolves or is one record, so a record that makes the whole check raise cannot hide
+    the access of the rest."""
+    if len(ids) > ACCESS_CHUNK:
+        acc, raising = [], []
+        for i in range(0, len(ids), ACCESS_CHUNK):
+            a, r = _filtered(M, ids[i:i + ACCESS_CHUNK], op)
+            acc += a
+            raising += r
+        return acc, raising
     try:
         with env.cr.savepoint():
             return M.browse(ids)._filtered_access(op).ids, []
