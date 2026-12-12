@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """failure_list.py verdict: the failure list fails on any
 ERROR/CRITICAL line or a non-zero -u exit, not only on modules left off the target."""
 import json

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """parity_verify column handling against a real PostgreSQL.
 
 - a subscription column present on the source but dropped on the migrated copy FAILs

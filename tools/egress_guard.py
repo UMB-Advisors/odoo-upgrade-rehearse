@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Egress guard for a rehearsal network: run inside a container on that network.
 
     egress_guard.py SUBNET GATEWAY "CONTAINER_IP/LEN ..."

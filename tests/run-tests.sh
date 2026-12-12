@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # The test suite, as CI runs it (.github/workflows/ci.yml).
 # Needs REHEARSE_TEST_PG (a libpq DSN of a throwaway PostgreSQL whose user may CREATE DATABASE), psql on PATH,
 # and python3 with psycopg2 and PyYAML. The database tests skip without REHEARSE_TEST_PG, so any skip, whatever

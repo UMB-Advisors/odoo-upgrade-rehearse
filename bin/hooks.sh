@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Sourced by bin/odoo-upgrade-rehearse: the hook stages. Needs, from the caller: here out verdict g_hook,
 # the stage() helper, and whatever the hook files themselves use (psql_db, db, net, p, image, run_label, ...).
 # A container a hook starts must carry --label "$run_label": cleanup removes exactly the containers with it.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """sql/neutralize-copy.sql and sql/neutralize-check.sql on a minimal schema.
 
 - res_users.password is scrubbed, and the check FAILs a copy that still holds one;

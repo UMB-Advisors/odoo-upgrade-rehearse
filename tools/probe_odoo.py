@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """ORM probe for an Odoo upgrade rehearsal, executed inside `odoo shell`.
 
 The harness pipes a preamble that sets REHEARSE_MODE and friends, then exec()s this

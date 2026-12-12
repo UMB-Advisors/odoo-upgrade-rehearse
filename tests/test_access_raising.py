@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """check_effective_access with record checks that raise.
 
 A record whose record-level check raises is refused to that user on that side (the

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Example fail-closed check (gate file neutralize_check_sql=): RAISE EXCEPTION (SQLSTATE P0001) on any address
 -- left outside example.invalid. The rehearsal also runs it on the raw restored copy, where it must RAISE.
 DO $$

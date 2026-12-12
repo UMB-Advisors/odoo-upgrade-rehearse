@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Parity verifier for an Odoo upgrade rehearsal: source copy vs migrated copy.
 
 Diffs a source copy against a migrated copy and exits 1 on any FAIL.

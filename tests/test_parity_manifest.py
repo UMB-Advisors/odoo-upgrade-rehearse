@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """parity_verify's id classification against a real PostgreSQL.
 
 What -u removes or adds on purpose is INFO; everything else still FAILs:

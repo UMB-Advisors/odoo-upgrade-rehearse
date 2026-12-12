@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """check_effective_access against the widenings / narrowings TSVs.
 
 A widened cell is excused only by a widenings row whose decided-by is the configured signer's sign-off
